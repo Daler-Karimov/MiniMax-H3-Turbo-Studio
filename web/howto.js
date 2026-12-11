@@ -68,7 +68,7 @@ export async function availableHowToList(cn) {
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 // Plays one how-to. The editor ones open the Edit view first; the others open the creation panel.
-export async function startHowTo(id, {openWorkspace = async () => (await import('./view_navigation.js')).openCreativeWorkspace()} = {}) {
+export async function startHowTo(id, {openWorkspace = async () => (await import('./view_navigation.js?v=20261210-v72')).openCreativeWorkspace()} = {}) {
     const howTo = HOWTOS.find(item => item.id === id);
     if (!howTo || !await howToAvailable(id) || !await openWorkspace()) return false;
     if (howTo.view === 'editor') {

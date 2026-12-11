@@ -5,7 +5,7 @@
 const frozen = rows => Object.freeze(rows.map(row => Object.freeze({...row})));
 export const SAMPLING_EFFORTS = frozen([
     {name: 'Light', zh: '轻量', steps: 8, twoPass: true, stepCache: null, upscale: 2, color: '#3dd6b5'},
-    {name: 'Medium', zh: '标准', steps: 8, twoPass: true, stepCache: null, upscale: 1.5, color: '#4ea8ff'},
+    {name: 'Medium', zh: '标准', steps: 8, twoPass: true, stepCache: null, upscale: 1.2, color: '#4ea8ff'},
     {name: 'High', zh: '精细', steps: 16, twoPass: false, stepCache: 'easycache-av', upscale: 2, color: '#9d7bff'},
     {name: 'Max', zh: '极致', steps: 20, twoPass: false, stepCache: 'easycache-av', upscale: 2, color: '#ffa94d'},
 ]);
@@ -64,7 +64,9 @@ export function effortFor(steps, twoPass, refine, stepCache = null, levels = SAM
 // Light; `scale` (absent when 2) tells Light from Medium; an earlier Mac result of 16 steps is High.
 export function resultEffort(plan) {
     const p = plan || {}, steps = p.base_steps, refine = p.enabled ? p.refine_steps : 0;
-    return effortFor(steps, !!p.enabled, p.enabled && steps === 8 && refine === 2 ? 3 : refine, p.step_cache ?? null, SAMPLING_EFFORTS, p.scale ?? 2)
+    const scale = p.scale ?? 2;
+    const normalizedScale = p.enabled && scale === 1.5 ? 1.2 : scale;
+    return effortFor(steps, !!p.enabled, p.enabled && steps === 8 && refine === 2 ? 3 : refine, p.step_cache ?? null, SAMPLING_EFFORTS, normalizedScale)
         || legacyMacEffort(steps, !!p.enabled, p.step_cache ?? null);
 }
 
@@ -80,9 +82,10 @@ export function passSwitch(on, steps, refine, stepCache = null, levels = SAMPLIN
         : {steps, refine, upscale: 2, stepCache: null};
 }
 
-// A continuation samples 8 + 3 in two passes: it keeps the factor of a two-pass level, else 2 (widget text).
+// A continuation samples 8 + 3 in two passes: two-pass levels keep their upscale factor (2, 1.5, or 1.2),
+// while single-pass levels (High / Max) upgrade to the sharpest supported continuation factor (1.2).
 export const continuationUpscale = (steps, twoPass, refine, stepCache, upscale, levels = SAMPLING_EFFORTS) =>
-    String(effortFor(Number(steps), twoPass !== false, Number(refine), stepCache, levels, upscale)?.twoPass ? upscaleOf(upscale) : 2);
+    String(twoPass !== false ? upscaleOf(upscale) : 1.2);
 
 // The level whose sampling table a plan needs, for naming a missing download (tiers.table_level):
 // the exact level or legacy alias, else the first with those steps (16 is High, 20 is Max,
@@ -116,34 +119,41 @@ export function createSamplingEffort(t, {onChange, onPreview = () => {}, levels 
     const nameButtons = efforts.map((tier, i) => {
         const b = el('button', 'fv-effort-name', effortName(t, tier)); b.type = 'button'; b.tabIndex = -1;
         b.style.setProperty('--fv-stop', i / 3);
-        b.onclick = () => { if (!disabled && pointer === null) commit(i); };
+        b.onclick = () => { if (!disabled && pointer === null && !b.hasAttribute('data-unavailable')) commit(i); };
         names.append(b); return b;
     });
     const custom = el('span', 'fv-effort-custom', t('Custom steps', '自定义步数')); custom.hidden = true;
     element.append(header, warning, rail, names, custom);
-    let selected = 0, disabled = false, pointer = null, draft = 0, currentSteps = 8, currentRefine = 3, twoPass = true, stepCache = null, upscale = 2, reason = '';
+    let selected = 0, disabled = false, continuation = false, pointer = null, draft = 0, currentSteps = 8, currentRefine = 3, twoPass = true, stepCache = null, upscale = 2, reason = '';
+    const maxIndex = () => (continuation ? 1 : 3);
     function paint(position) {
         element.style.setProperty('--fv-position', position / 3);
-        const index = Math.round(position), tier = efforts[index];
+        const index = Math.max(0, Math.min(maxIndex(), Math.round(position))), tier = efforts[index];
         nameButtons.forEach((b, i) => b.toggleAttribute('data-active', i === index));
         stops.forEach((stop, i) => stop.toggleAttribute('data-filled', i <= position + .01));
         rail.setAttribute('aria-valuenow', String(index));
-        rail.setAttribute('aria-valuetext', `${effortName(t, tier)}, ${tier.steps}${tier.twoPass ? ' + 3' : ''} ${t('steps', '步')}`);
+        if (continuation) {
+            const scale = index === 0 ? '2' : '1.2';
+            rail.setAttribute('aria-valuetext', `${effortName(t, tier)}, 8 + 3 ${t('steps', '步')}, ${scale}× upscale`);
+        } else {
+            rail.setAttribute('aria-valuetext', `${effortName(t, tier)}, ${tier.steps}${tier.twoPass ? ' + 3' : ''} ${t('steps', '步')}`);
+        }
     }
     function position(event) {
         const box = rail.getBoundingClientRect();
         // The knob's center travels between 18 px from either end (4 px inset, 28 px knob).
-        return Math.max(0, Math.min(3, (event.clientX - box.left - 18) / (box.width - 36) * 3));
+        return Math.max(0, Math.min(maxIndex(), (event.clientX - box.left - 18) / (box.width - 36) * 3));
     }
     function commit(index) {
-        selected = index; custom.hidden = true; delete element.dataset.custom;
-        paint(index); onChange(efforts[index]);
+        const clamped = Math.max(0, Math.min(maxIndex(), index));
+        selected = clamped; custom.hidden = true; delete element.dataset.custom;
+        paint(clamped); onChange(efforts[clamped]);
         knob.classList.remove('fv-effort-pop'); void knob.offsetWidth; knob.classList.add('fv-effort-pop');
     }
     function cancel() {
         const id = pointer; pointer = null; delete rail.dataset.dragging;
         if (id !== null && rail.hasPointerCapture(id)) rail.releasePointerCapture(id);
-        update({baseSteps: currentSteps, refineSteps: currentRefine, twoPass, stepCache, upscale, disabled, reason});
+        update({baseSteps: currentSteps, refineSteps: currentRefine, twoPass, stepCache, upscale, disabled, continuation, reason});
         onPreview(null);
     }
     rail.onpointerdown = event => {
@@ -169,29 +179,72 @@ export function createSamplingEffort(t, {onChange, onPreview = () => {}, levels 
         rail.dataset.keyboard = 'true';
         if (event.key === 'Escape' && pointer !== null) { event.preventDefault(); event.stopPropagation(); cancel(); return; }
         if (disabled || pointer !== null) return;
-        const next = {ArrowRight: selected + 1, ArrowUp: selected + 1, ArrowLeft: selected - 1, ArrowDown: selected - 1, Home: 0, End: 3}[event.key];
+        const limit = maxIndex();
+        const next = {ArrowRight: selected + 1, ArrowUp: selected + 1, ArrowLeft: selected - 1, ArrowDown: selected - 1, Home: 0, End: limit}[event.key];
         if (next === undefined) return;
-        event.preventDefault(); commit(Math.max(0, Math.min(3, next)));
+        event.preventDefault(); commit(Math.max(0, Math.min(limit, next)));
     };
     function update(state) {
         currentSteps = Number(state.baseSteps); currentRefine = Number(state.refineSteps);
-        twoPass = state.twoPass; stepCache = stepCacheOf(state.stepCache); upscale = upscaleOf(state.upscale); disabled = state.disabled; reason = state.reason || '';
+        twoPass = state.twoPass; stepCache = stepCacheOf(state.stepCache); upscale = upscaleOf(state.upscale);
+        disabled = Boolean(state.disabled); continuation = Boolean(state.continuation); reason = state.reason || '';
+        const limit = maxIndex();
         rail.tabIndex = disabled ? -1 : 0; rail.setAttribute('aria-disabled', String(disabled));
+        rail.setAttribute('aria-valuemax', String(limit));
         element.dataset.disabled = String(disabled);
+        element.dataset.continuation = String(continuation);
         if (pointer !== null) return;
-        const level = effortFor(currentSteps, twoPass, currentRefine, stepCache, efforts, upscale);
-        // Custom steps sit at the nearest level, preferring one with the same pass count.
-        const distance = v => Math.abs(v.steps - currentSteps) * 2 + (v.twoPass !== twoPass);
-        selected = level ? efforts.indexOf(level) : efforts.reduce((best, v, i) => distance(v) < distance(efforts[best]) ? i : best, 0);
-        const isCustom = !level;
+        let isCustom = false;
+        if (continuation) {
+            if (!twoPass || currentSteps > 8 || upscale === 1.2) {
+                selected = 1; // Medium = 1.2x (highest quality for Continue; High and Max are unavailable)
+            } else if (upscale === 1.5) {
+                selected = 1;
+                isCustom = true;
+            } else {
+                selected = 0; // Light = 2x
+            }
+        } else {
+            const level = effortFor(currentSteps, twoPass, currentRefine, stepCache, efforts, upscale);
+            // Custom steps sit at the nearest level, preferring one with the same pass count.
+            const distance = v => Math.abs(v.steps - currentSteps) * 2 + (v.twoPass !== twoPass) + (v.twoPass && twoPass ? Math.abs(v.upscale - upscale) : 0);
+            selected = level ? efforts.indexOf(level) : efforts.reduce((best, v, i) => distance(v) < distance(efforts[best]) ? i : best, 0);
+            isCustom = !level;
+        }
         element.dataset.custom = String(isCustom); custom.hidden = !isCustom;
         const unit = currentSteps === 1 && !twoPass ? t('step', '步') : t('steps', '步');
-        custom.textContent = `${t('Custom', '自定义')} · ${currentSteps}${twoPass ? ' + ' + currentRefine : ''} ${unit}`;
+        const customScale = twoPass && upscale !== 2 ? ` · ${upscale}×` : '';
+        custom.textContent = `${t('Custom', '自定义')} · ${currentSteps}${twoPass ? ' + ' + currentRefine : ''} ${unit}${customScale}`;
         paint(selected);
         if (isCustom) rail.setAttribute('aria-valuetext', custom.textContent);
-        rail.title = disabled ? reason || t('Controlled by connected nodes.', '由连接的节点控制。')
-            : t('Same model. Higher effort uses more sampling steps; results vary by scene.', '使用同一模型，提高档位会增加采样步数；效果因场景而异。');
-        for (const name of nameButtons) { name.disabled = disabled; name.title = ''; }
+        if (disabled) {
+            rail.title = reason || t('Controlled by connected nodes.', '由连接的节点控制。');
+        } else if (continuation) {
+            rail.title = 'Continue video uses Two-pass (8 + 3 steps): Light = 2× upscale, Medium = 1.2× upscale. High and Max (single pass) are unavailable in Continue mode.';
+        } else {
+            rail.title = t('Same model. Higher effort uses more sampling steps; results vary by scene.', '使用同一模型，提高档位会增加采样步数；效果因场景而异。');
+        }
+        const contHints = [
+            'Continue mode: Two-pass (8 + 3 steps), 2× upscale (fastest).',
+            'Continue mode: Two-pass (8 + 3 steps), 1.2× upscale (sharpest for Continue).',
+            'Unavailable for Continue video: High uses a 16-step single pass (standalone generation only). Use Medium for 1.2× upscale.',
+            'Unavailable for Continue video: Max uses a 20-step single pass (standalone generation only). Use Medium for 1.2× upscale.'
+        ];
+        const normalHints = [
+            'Light: Two-pass (8 + 3 steps), 2× upscale (upscale factor can be changed in Advanced).',
+            'Medium: Two-pass (8 + 3 steps), 1.2× upscale (upscale factor can be changed in Advanced).',
+            'High: Single pass (16 steps, full resolution).',
+            'Max: Single pass (20 steps, full resolution).'
+        ];
+        nameButtons.forEach((name, i) => {
+            const unavail = continuation && i >= 2;
+            name.disabled = disabled;
+            name.toggleAttribute('data-unavailable', unavail);
+            if (unavail) name.setAttribute('aria-disabled', 'true');
+            else name.removeAttribute('aria-disabled');
+            name.title = disabled ? '' : (continuation ? contHints[i] : normalHints[i]);
+        });
+        stops.forEach((stop, i) => stop.toggleAttribute('data-unavailable', continuation && i >= 2));
     }
     // The machine's own table (effortsFrom); the names stay, the plans follow the machine.
     function setLevels(next) {
@@ -199,7 +252,7 @@ export function createSamplingEffort(t, {onChange, onPreview = () => {}, levels 
         if (!next || next.length !== efforts.length || (macLevels.has(next) === macLevels.has(efforts)
             && next.every((tier, i) => same(tier, efforts[i])))) return;
         efforts = next;
-        update({baseSteps: currentSteps, refineSteps: currentRefine, twoPass, stepCache, upscale, disabled, reason});
+        update({baseSteps: currentSteps, refineSteps: currentRefine, twoPass, stepCache, upscale, disabled, continuation, reason});
     }
     return {element, update, setLevels, levels: () => efforts, setWarning(text) { warning.textContent = text; warning.hidden = !text; }, setEstimate(text, title = '') { estimate.textContent = text; if (title) estimate.title = title; else estimate.removeAttribute('title'); }, dispose: cancel};
 }

@@ -29,3 +29,22 @@ def fit_frames(frames, width, height, chunk=16):
         scaled = functional.interpolate(block.permute(0, 3, 1, 2).float(), size=(height, width), mode='area')
         result[start:start + block.shape[0]] = scaled.round_().clamp_(0, 255).to(torch.uint8).permute(0, 2, 3, 1)
     return result
+
+
+def crop_chunk_count(count, chunk=16):
+    return max(1, (int(count) + chunk - 1) // chunk)
+
+
+def crop_frames(frames, left, top, width, height, chunk=16):
+    """Yield contiguous uint8 frame chunks cropped to (left, top, width, height)."""
+    import numpy as np
+    import torch
+    count, source_height, source_width = frames.shape[0], frames.shape[1], frames.shape[2]
+    if left < 0 or top < 0 or width <= 0 or height <= 0 or left + width > source_width or top + height > source_height:
+        raise ValueError('Crop box is outside decoded frames')
+    for start in range(0, count, chunk):
+        block = frames[start:start + chunk, top:top + height, left:left + width]
+        if torch.is_tensor(block):
+            yield block.contiguous()
+        else:
+            yield torch.from_numpy(np.ascontiguousarray(block))

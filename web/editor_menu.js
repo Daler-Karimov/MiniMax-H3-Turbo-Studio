@@ -1,6 +1,7 @@
 // Track menus share the selection commands; they never choose an edit's landing position.
-import * as model from './editor_model.js';
-import {clickSelection, createSelectionActions, isTyping, selectedIds, playheadIds} from './editor_select.js';
+import * as model from './editor_model.js?v=20261210-v72';
+import {canRestoreOriginal} from './editor_audio_rules.js?v=20261210-v72';
+import {clickSelection, createSelectionActions, isTyping, selectedIds, playheadIds} from './editor_select.js?v=20261210-v72';
 
 const registered = new Set();
 // Groups appear in first-registration order; matching groups stay together.
@@ -26,25 +27,64 @@ export function menuContext({state, commands, t = en => en, actions = {}, clip =
 }
 
 export function menuItems(context) {
-    const {record, ids, clip, playhead, commands, t, modifier} = context;
+    const {record, ids, clip, playhead, commands, actions, track, t, modifier} = context;
     const busy = item => ['queued', 'running'].includes(item.pending);
     const members = ids.map(id => model.find(record, id)).filter(Boolean);
     const generating = members.some(busy);
+    const locked = members.some(item => record.tracks.find(row => row.clips.some(c => c.id === item.id))?.locked);
     const copyable = members.some(item => model.pair(record, item.id).every(member => member.source && !busy(member)));
-    const command = (key, label, shortcut, enabled = true, group = 'edit') =>
-        ({group, label, shortcut, enabled, run: () => commands.run(key)});
+    const command = (key, label, shortcut, enabled = true, group = 'edit', options = undefined) =>
+        ({group, label, shortcut, enabled, run: () => commands.run(key, options)});
     const splitTargets = playheadIds(record, context.state.selection, playhead).map(id => model.find(record, id));
     const splitBusy = splitTargets.some(item => model.pair(record, item.id).some(busy));
     const canSplit = splitTargets.some(item => playhead > item.start && playhead < item.start + item.frames);
+    const hasLinked = members.some(item => !!item.link);
+    const hasVideo = members.some(item => record.tracks.find(row => row.kind === 'video' && row.clips.some(c => c.id === item.id)));
+    const hasAudio = members.some(item => record.tracks.find(row => row.kind === 'audio' && row.clips.some(c => c.id === item.id)));
+    const singleVideo = context.count === 1 && members.length === 1 && hasVideo ? members[0] : null;
+    const canReattach = !!singleVideo && canRestoreOriginal(record, singleVideo.id);
     const items = context.where === 'part' ? [
         command('c', t('Copy', '复制'), `${modifier}+C`, copyable),
         command('x', t('Cut', '剪切'), `${modifier}+X`, copyable && !generating),
         command('d', t('Duplicate', '创建副本'), `${modifier}+D`, copyable),
         command('delete', t('Delete', '删除'), 'Delete', !generating),
+        ...(hasLinked ? [
+            command('unlink', t('Detach audio', '分离声音'), '', !generating && !locked, 'link', {focusId: clip?.id}),
+            ...(hasVideo ? [command('delete-video', t('Delete video only', '仅删除画面'), '', !generating && !locked, 'link')] : []),
+            ...(hasAudio ? [command('delete-audio', t('Delete audio only', '仅删除声音'), '', !generating && !locked, 'link')] : []),
+        ] : canReattach ? [
+            command('reattach', t('Reattach audio', '放回原声'), '', !generating && !locked, 'link'),
+        ] : []),
         command('b', t('Split', '剪开'), `${modifier}+B`, !splitBusy && canSplit, 'split'),
     ] : [
         command('v', t('Paste', '粘贴'), `${modifier}+V`, commands.canPaste()),
-        command('a', t('Select all', '全选'), `${modifier}+A`, record.tracks.some(track => track.clips.length)),
+        command('a', t('Select all', '全选'), `${modifier}+A`, record.tracks.some(row => row.clips.length)),
+        ...(actions.addVideoTrack ? [{
+            group: 'tracks',
+            label: t('Add video track', '添加画面轨'),
+            shortcut: '',
+            enabled: record.tracks.filter(row => row.kind === 'video').length < model.MAX_VIDEO_TRACKS,
+            run: () => actions.addVideoTrack(),
+        }] : []),
+        ...(actions.addAudioTrack ? [{
+            group: 'tracks',
+            label: t('Add audio track', '添加声音轨'),
+            shortcut: '',
+            enabled: record.tracks.filter(row => row.kind === 'audio').length < model.MAX_AUDIO_TRACKS,
+            run: () => actions.addAudioTrack(),
+        }] : []),
+        ...(actions.removeTrack && track && track !== 'v1' && track !== 'a1' && (model.isVideoTrackId(track) || model.isAudioTrackId(track)) ? [{
+            group: 'tracks',
+            label: model.isVideoTrackId(track)
+                ? t(`Remove Video ${model.trackNumber(track)}`, `移除画面 ${model.trackNumber(track)}`)
+                : t(`Remove Audio ${model.trackNumber(track)}`, `移除声音 ${model.trackNumber(track)}`),
+            shortcut: '',
+            enabled: (() => {
+                const row = record.tracks.find(r => r.id === track);
+                return !!row && !row.locked && !row.clips.some(busy);
+            })(),
+            run: () => actions.removeTrack(track),
+        }] : []),
     ];
     const value = field => typeof field === 'function' ? field(context) : field;
     for (const item of registered) if (item.where === context.where) items.push({...item,

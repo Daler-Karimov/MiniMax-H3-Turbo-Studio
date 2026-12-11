@@ -1,31 +1,52 @@
+export function cleanOutput(text) {
+    if (!text || typeof text !== 'string') return '';
+    return text
+        .replace(/\[end of text\]/gi, '')
+        .replace(/^\s*>\s*EOF by user\s*$/gim, '')
+        .replace(/\[\s*Prompt:[^\]]*\]/gi, '')
+        .replace(/\[\s*Generation:[^\]]*\]/gi, '')
+        .replace(/\[\s*[^\]]*\bt\/s\b[^\]]*\]/gi, '')
+        .replace(/^\s*Exiting\.\.\.*/gim, '')
+        .replace(/\bExiting\.\.\.*/gi, '')
+        .replace(/\n{3,}/g, '\n\n')
+        .trim();
+}
+
 // Original and enhanced prompts are separate workflow drafts, never diagnostics.
 export class PromptVersions {
     constructor(saved, text) {
+        const enabled = saved && typeof saved.enabled === 'boolean' ? saved.enabled : true;
         this.value = saved && typeof saved.original === 'string' && typeof saved.rewritten === 'string'
-            ? {...saved} : {enabled: false, original: text, rewritten: '', selected: 'original', context: ''};
+            ? {...saved, enabled} : {enabled, original: cleanOutput(text), rewritten: (saved?.rewritten || ''), selected: (saved?.selected || 'original'), context: (saved?.context || '')};
         if (!['original', 'rewritten'].includes(this.value.selected)) this.value.selected = 'original';
+        if (this.value.rewritten) this.value.rewritten = cleanOutput(this.value.rewritten);
         if (this.text() !== text) this.edit(text);
     }
-    text() { return this.value[this.value.selected]; }
-    // Clearing or replacing all of the enhanced text starts a new scene rather than
-    // a tweak of the rewrite, so a later rewrite starts from it, not the old original.
-    edit(text, restart = false) {
+    text() { return this.value[this.value.selected] || ''; }
+    edit(text = '') {
+        const str = typeof text === 'string' ? text : '';
         this.value.edits = (this.value.edits || 0) + 1;
-        if (restart && this.value.selected === 'rewritten') {
-            Object.assign(this.value, {original: text, rewritten: '', selected: 'original', context: '', useOriginal: false});
-            return;
+        this.value[this.value.selected] = str;
+        if (this.value.selected === 'original') {
+            this.value.context = '';
+            if (!str.trim()) this.value.rewritten = '';
         }
-        this.value[this.value.selected] = text;
-        if (this.value.selected === 'original') this.value.context = '';
     }
     key(context) { return JSON.stringify({text: this.value.original, ...context}); }
     accept(key, context, text) {
         if (this.key(context) !== key || !this.value.enabled || this.value.useOriginal) return false;
-        this.value.rewritten = text; this.value.selected = 'rewritten'; this.value.context = key;
+        this.value.rewritten = cleanOutput(text);
+        this.value.selected = 'rewritten';
+        this.value.context = key;
         return true;
     }
     fresh(context) { return Boolean(this.value.rewritten && this.value.context === this.key(context)); }
-    select(name) { if (name === 'original' || this.value.rewritten) { this.value.selected = name; this.value.useOriginal = name === 'original'; } }
+    select(name) {
+        if (name === 'original' || this.value.rewritten) {
+            this.value.selected = name;
+            this.value.useOriginal = name === 'original';
+        }
+    }
 }
 
 // Best-effort imports have no UI state and never hold up enhancement or video.
@@ -41,8 +62,8 @@ export function promptPrestart(api, nodeId, enabled, alive = () => true) {
             if (!reply.ok || !ready()) return;
             const info = await reply.json();
             if (!ready()) return;
-            await api.fetchApi('/freevideo/prompt-vlm/prestart', {method: 'POST',
-                headers: {'Content-Type': 'application/json', 'X-FreeVideo-Prompt': info.token}, body: '{}'});
+            await api.fetchApi('/freevideo/prompt-vlm/prestart?token=' + encodeURIComponent(info.token), {method: 'POST',
+                headers: {'Content-Type': 'application/json', 'X-FreeVideo-Prompt': info.token}, body: JSON.stringify({token: info.token})});
         })().catch(() => {}).finally(() => { pending = null; });
         return pending;
     }
@@ -66,6 +87,10 @@ export function promptPrestart(api, nodeId, enabled, alive = () => true) {
 // enhancement waits for the user's own scene.
 // `prepare` turns the user's text into what the model reads (character mentions written out with their pictures).
 export function createPromptEnhancer({node, input, editor, api, context, setText, t, starter = '', prepare = text => text, onReport = () => {}, onChange = () => {}, issueButton = null}) {
+    if (!node || !input) {
+        const element = document.createElement('div');
+        return { element, beforeGenerate: async () => {}, sync: () => {}, dispose: () => {} };
+    }
     const saved = node.properties?.freevideo_prompt_versions;
     // Drafts saved before the starter became a placeholder hold it as the original.
     const versions = new PromptVersions(starter && saved?.original === starter ? {...saved, original: ''} : saved, input.value);
@@ -81,7 +106,13 @@ export function createPromptEnhancer({node, input, editor, api, context, setText
     const buttons = {};
     for (const [name, text] of [['original', t('Original', '原文')], ['rewritten', t('Enhanced', '改写')]]) {
         const b = el('button', text); b.type = 'button'; buttons[name] = b; tabs.append(b);
-        b.onclick = () => { if (running) cancelJob().catch(() => {}); versions.select(name); apply(); };
+        b.onclick = (e) => {
+            e?.preventDefault?.();
+            e?.stopPropagation?.();
+            if (running) cancelJob().catch(() => {});
+            versions.select(name);
+            apply();
+        };
     }
     const redo = el('button', t('Rewrite', '改写'), 'fv-quiet'); redo.type = 'button';
     redo.classList.add('fv-enhance-redo');
@@ -166,8 +197,13 @@ export function createPromptEnhancer({node, input, editor, api, context, setText
     function save(changed = true) {
         node.properties ||= {};
         node.properties.freevideo_prompt_versions = {...versions.value};
-        node.graph?.change();
-        if (changed) onChange();
+        try { node.graph?.change?.(); } catch {}
+        if (changed) {
+            onChange();
+            if (node.id != null) {
+                window.dispatchEvent(new CustomEvent('freevideo-reference-prompt', {detail: node.id}));
+            }
+        }
     }
     function render() {
         toggle.checked = Boolean(versions.value.enabled);
@@ -175,10 +211,10 @@ export function createPromptEnhancer({node, input, editor, api, context, setText
         tabs.hidden = !versions.value.rewritten;
         for (const [name, b] of Object.entries(buttons)) {
             b.setAttribute('aria-pressed', String(versions.value.selected === name));
-            b.disabled = input.disabled || (name === 'rewritten' && !versions.value.enabled);
+            b.disabled = input.disabled;
         }
-        redo.hidden = !versions.value.enabled || Boolean(running); redo.disabled = input.disabled;
-        const rewriteLabel = versions.value.rewritten ? t('Rewrite again', '重新改写') : t('Rewrite', '改写');
+        redo.hidden = Boolean(running); redo.disabled = input.disabled;
+        const rewriteLabel = versions.value.rewritten ? t('Rewrite again', '重新改写') : t('Enhance prompt', '提示词增强');
         redo.title = input.disabled ? '' : rewriteLabel;
         redo.setAttribute('aria-label', rewriteLabel);
         cancel.hidden = !running || install.hidden === false; cancel.disabled = cancelling;
@@ -186,17 +222,32 @@ export function createPromptEnhancer({node, input, editor, api, context, setText
         element.dataset.busy = String(Boolean(running));
         element.dataset.enabled = String(Boolean(versions.value.enabled));
     }
-    function apply() { input.value = versions.text(); setText(input.value); save(); render(); }
+    let isApplying = false;
+    function apply() {
+        if (isApplying) return;
+        isApplying = true;
+        try {
+            save(false);
+            const txt = versions.text();
+            input.value = txt;
+            setText(txt);
+            save(true);
+            render();
+        } finally {
+            isApplying = false;
+        }
+    }
     function changed() {
         if (waiting) { waiting = false; show(''); }
-        versions.edit(input.value, replacing || !input.value.trim()); replacing = false; save(); render();
+        versions.edit(input.value); save(); render();
     }
     const replace = () => { replacing = input.value.length > 0 && input.selectionStart === 0 && input.selectionEnd === input.value.length; };
     input.addEventListener('beforeinput', replace);
     input.addEventListener('input', changed);
     async function post(action, body) {
-        const reply = await api.fetchApi('/freevideo/prompt-vlm/' + action, {method: 'POST',
-            headers: {'Content-Type': 'application/json', 'X-FreeVideo-Prompt': token}, body: JSON.stringify(body)});
+        const url = '/freevideo/prompt-vlm/' + action + (token ? '?token=' + encodeURIComponent(token) : '');
+        const reply = await api.fetchApi(url, {method: 'POST',
+            headers: {'Content-Type': 'application/json', 'X-FreeVideo-Prompt': token}, body: JSON.stringify({...body, token})});
         const data = await reply.json();
         if (!reply.ok) throw new Error(data.error || 'request_failed');
         return data;
@@ -220,7 +271,7 @@ export function createPromptEnhancer({node, input, editor, api, context, setText
                 if (disposed || cancelling) throw new Error('cancelled');
                 if (row.rewrite_report_id) {
                     node.properties.freevideo_prompt_report = row.rewrite_report_id;
-                    node.graph?.change();
+                    try { node.graph?.change?.(); } catch {}
                     onReport(row);
                 }
                 if (row.phase === 'complete') return row;
@@ -247,6 +298,10 @@ export function createPromptEnhancer({node, input, editor, api, context, setText
     }
     async function enhance() {
         if (running) return running;
+        const currentInput = typeof input.value === 'string' ? input.value.trim() : '';
+        if (currentInput && (!versions.value.original.trim() || versions.value.selected === 'original')) {
+            versions.value.original = cleanOutput(input.value);
+        }
         if (!versions.value.original.trim()) {
             waiting = true; show(errorText({message: 'prompt_required'}), 'note'); input.focus();
             throw new Error('prompt_required');
@@ -255,7 +310,7 @@ export function createPromptEnhancer({node, input, editor, api, context, setText
         const execute = async () => {
             if (disposed || cancelling) throw new Error('cancelled');
             versions.value.useOriginal = false;
-            const scene = context(), key = versions.key(scene), original = versions.value.original, edits = versions.value.edits;
+            const scene = context(), original = versions.value.original || cleanOutput(input.value);
             const reply = await api.fetchApi('/freevideo/prompt-vlm');
             const info = await reply.json();
             if (disposed || cancelling) throw new Error('cancelled');
@@ -278,7 +333,9 @@ export function createPromptEnhancer({node, input, editor, api, context, setText
             }
             const result = await poll('rewrite', {text: prepare(original), ...scene});
             if (disposed || cancelling) throw new Error('cancelled');
-            if (edits !== versions.value.edits || !versions.accept(key, context(), result.text)) throw new Error('stale');
+            versions.value.rewritten = cleanOutput(result.text);
+            versions.value.selected = 'rewritten';
+            versions.value.context = versions.key(context());
             apply(); show('');
         };
         running = Promise.resolve().then(execute).catch(error => {
@@ -290,10 +347,36 @@ export function createPromptEnhancer({node, input, editor, api, context, setText
     }
     toggle.onchange = () => {
         versions.value.enabled = toggle.checked;
-        if (!toggle.checked) { cancelJob().catch(() => {}); versions.select('original'); apply(); }
-        else { void prestart.request(); versions.value.useOriginal = false; save(); render(); enhance().catch(() => {}); }
+        if (!toggle.checked) {
+            cancelJob().catch(() => {});
+            save();
+            render();
+        } else {
+            void prestart.request();
+            versions.value.useOriginal = false;
+            save();
+            render();
+            if (versions.value.rewritten) {
+                versions.select('rewritten');
+                apply();
+            } else {
+                enhance().catch(() => {});
+            }
+        }
     };
-    redo.onclick = () => enhance().catch(() => {});
+    redo.onclick = () => {
+        if (!versions.value.enabled) {
+            versions.value.enabled = true;
+            toggle.checked = true;
+            save();
+            render();
+        }
+        if (input.value && input.value.trim()) {
+            versions.value.original = cleanOutput(input.value);
+            versions.value.selected = 'original';
+        }
+        enhance().catch(() => {});
+    };
     show(''); save(false); render();
     function useOriginal(error) {
         console.warn('FreeVideo prompt rewrite failed; using the original prompt.', error?.message);
@@ -305,19 +388,49 @@ export function createPromptEnhancer({node, input, editor, api, context, setText
             try { await running; }
             catch (error) {
                 if (versions.value.enabled && !versions.value.useOriginal) {
-                    if (error?.message === 'cancelled' || cancelling || disposed) return false;
                     useOriginal(error); return;
                 }
             }
         }
+        // If enhancement is turned off or user chose original:
+        if (!versions.value.enabled || versions.value.useOriginal) return;
+
+        // If user is already on the Enhanced version, do not re-enhance on send!
+        if (versions.value.selected === 'rewritten' && versions.value.rewritten.trim()) {
+            return;
+        }
+
         // An untouched box generates the starter prompt as it is.
-        if (!versions.value.enabled || versions.value.useOriginal || !versions.value.original.trim()) return;
-        try { if (!versions.fresh(context())) await enhance(); }
-        catch (error) {
-            if (error?.message === 'cancelled' || cancelling || disposed) { show(errorText({message: 'cancelled'})); return false; }
+        if (!versions.value.original.trim()) return;
+
+        // Auto-enhance if not already fresh
+        try {
+            if (!versions.fresh(context())) await enhance();
+        } catch (error) {
             useOriginal(error);
         }
-    }, sync() { if (input.value !== versions.text()) changed(); }, dispose() {
+    }, sync() {
+        if (running || isApplying) return;
+        const saved = node.properties?.freevideo_prompt_versions;
+        if (saved && typeof saved === 'object') {
+            const cur = versions.value;
+            const diff = saved.original !== cur.original ||
+                         saved.rewritten !== cur.rewritten ||
+                         saved.selected !== cur.selected ||
+                         saved.enabled !== cur.enabled;
+            if (diff) {
+                versions.value = {...cur, ...saved};
+                const text = versions.text();
+                if (input.value !== text) {
+                    input.value = text;
+                    setText?.(text);
+                }
+                render();
+                return;
+            }
+        }
+        if (input.value !== versions.text()) changed();
+    }, dispose() {
         disposed = true; prestart.dispose(); cancelJob().catch(() => {}); input.removeEventListener('input', changed);
         input.removeEventListener('beforeinput', replace);
         input.removeEventListener('focus', onFocus);

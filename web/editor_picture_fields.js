@@ -1,12 +1,23 @@
 // Sparse wire fields; normalization matches editor_geometry/editor_picture._fields.
 export const PICTURE_DEFAULTS = Object.freeze({fit: 'cover', crop_left: 0, crop_top: 0, crop_right: 0, crop_bottom: 0,
-    flip_h: false, flip_v: false, rotate: 0, scale: 1, offset_x: 0, offset_y: 0});
+    flip_h: false, flip_v: false, rotate: 0, scale: 1, offset_x: 0, offset_y: 0,
+    color_brightness: 0, color_contrast: 0, color_saturation: 0, color_gamma: 0,
+    color_sharpness: 0, color_blur: 0});
+const COLOR_BOUNDS = Object.freeze({
+    color_brightness: [-50, 50],
+    color_contrast: [-50, 50],
+    color_saturation: [-100, 100],
+    color_gamma: [-50, 50],
+    color_sharpness: [0, 100],
+    color_blur: [0, 100],
+});
 export function pictureFields(value = {}) {
     value = value && typeof value === 'object' ? value : {};
     const result = {fit: value.fit === 'contain' ? 'contain' : 'cover'};
     for (const [key, fallback] of Object.entries(PICTURE_DEFAULTS)) {
         if (key === 'fit') continue;
-        const v = value[key], [low, high] = key.startsWith('crop_') ? [0, .9] : key === 'scale' ? [.1, 10] : key === 'rotate' ? [-180, 180] : [-2, 2];
+        const v = value[key];
+        const [low, high] = COLOR_BOUNDS[key] || (key.startsWith('crop_') ? [0, .9] : key === 'scale' ? [.1, 10] : key === 'rotate' ? [-180, 180] : [-2, 2]);
         result[key] = typeof fallback === 'boolean' ? v === true : typeof v !== 'number' || Number.isNaN(v) ? fallback : Math.min(high, Math.max(low, v));
     }
     for (const [a, b] of [['crop_left', 'crop_right'], ['crop_top', 'crop_bottom']]) {
@@ -26,7 +37,8 @@ export function pictureEditor({copy, trackBy, check, pictureFit, finish}) {
     const end = clip => clip.start + clip.frames;
     return function (record, id, fields) {
         check(fields !== null && typeof fields === 'object' && !Array.isArray(fields), 'invalid');
-        const next = copy(record), clip = trackBy(next, 'v1').clips.find(c => c.id === id);
+        const next = copy(record);
+        const clip = next.tracks.filter(t => t.kind === 'video').flatMap(t => t.clips).find(c => c.id === id);
         check(clip && clip.source, 'missing');
         if (fields.fit !== undefined) pictureFit(fields.fit);
         replacePicture(clip, {...clip, ...fields});

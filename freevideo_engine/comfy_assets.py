@@ -29,6 +29,33 @@ EXTENSIONS = {
 REFERENCE_INPUTS = ('reference', *(f'reference_{i}' for i in range(2, 9)))
 
 
+def match_lora_name(name, names):
+    """Match a requested LoRA name against ComfyUI's registered loras list.
+
+    Checks exact match, slash-normalized match, and (when a file was moved into a
+    subfolder) a unique basename match. Returns the registered library name or None.
+    """
+    if not isinstance(name, str) or not name:
+        return None
+    available = {}
+    by_base = {}
+    for item in names:
+        if not isinstance(item, str) or not item.lower().endswith('.safetensors'):
+            continue
+        norm = item.replace('\\', '/')
+        available.setdefault(item, item)
+        available.setdefault(norm, item)
+        base = PurePosixPath(norm).name.casefold()
+        by_base.setdefault(base, []).append(item)
+    norm_req = name.replace('\\', '/')
+    matched = available.get(name) or available.get(norm_req)
+    if matched is not None:
+        return matched
+    base_req = PurePosixPath(norm_req).name.casefold()
+    candidates = by_base.get(base_req) or ()
+    return candidates[0] if len(candidates) == 1 else None
+
+
 def resolve_loras(serialized, names, resolve, previous=None):
     """Resolve a UI stack through Comfy's registered libraries, never raw paths."""
     serialized = optional_text(serialized, '[]')
@@ -38,7 +65,6 @@ def resolve_loras(serialized, names, resolve, previous=None):
     result = list(previous or [])
     if not isinstance(rows, list) or len(rows) + len(result) > 32:
         raise ValueError('Use at most 32 LoRAs per request')
-    available = set(names)
     for row in rows:
         if not isinstance(row, dict) or set(row) - {'name', 'strength', 'enabled'}:
             raise ValueError('Invalid LoRA item')
@@ -50,10 +76,11 @@ def resolve_loras(serialized, names, resolve, previous=None):
         if (isinstance(strength, bool) or not isinstance(strength, (int, float))
                 or not math.isfinite(strength) or not -100 <= strength <= 100):
             raise ValueError('LoRA strength must be a finite number between -100 and 100')
-        if not isinstance(name, str) or name not in available or not name.lower().endswith('.safetensors'):
+        matched = match_lora_name(name, names)
+        if matched is None or not matched.lower().endswith('.safetensors'):
             raise ValueError('Select an available safetensors LoRA from your ComfyUI model folders')
         if strength != 0:
-            result.append({'path': str(Path(resolve(name)).resolve()), 'strength': strength})
+            result.append({'path': str(Path(resolve(matched)).resolve()), 'strength': strength})
     return result
 
 
@@ -65,6 +92,47 @@ def media_kind(filename):
     raise ValueError('Choose a supported image, video or audio file')
 
 
+def extract_video_frame(path, which='first'):
+    """Extract a frame ('first' or 'last') from a video file and return as a PIL Image."""
+    import av
+    with av.open(str(path)) as container:
+        stream = next(iter(container.streams.video), None)
+        if stream is None:
+            raise ValueError(f'No video stream found in {Path(path).name}')
+        if which == 'first':
+            for frame in container.decode(stream):
+                return frame.to_image().convert('RGB')
+        elif which == 'last':
+            duration = stream.duration
+            if duration and duration > 0 and stream.time_base:
+                tb = float(stream.time_base)
+                sec = duration * tb
+                seek_sec = max(0.0, sec - 0.5)
+                try:
+                    container.seek(int(seek_sec / tb), stream=stream)
+                except Exception:
+                    pass
+            last_frame = None
+            for frame in container.decode(stream):
+                last_frame = frame
+            if last_frame is not None:
+                return last_frame.to_image().convert('RGB')
+            # Fallback if seeking went past EOF
+            try:
+                container.seek(0)
+            except Exception:
+                pass
+            for frame in container.decode(stream):
+                last_frame = frame
+            if last_frame is not None:
+                return last_frame.to_image().convert('RGB')
+            raise ValueError(f'Could not decode frames from {Path(path).name}')
+        else:
+            for frame in container.decode(stream):
+                return frame.to_image().convert('RGB')
+            raise ValueError(f'Could not decode frames from {Path(path).name}')
+
+
 def resolve_assets(serialized, input_directory):
     serialized = optional_text(serialized, '[]')
     if not isinstance(serialized, str) or len(serialized) > 128 * 1024:
@@ -74,9 +142,16 @@ def resolve_assets(serialized, input_directory):
         raise ValueError('Use at most 32 media items')
     root = Path(input_directory).resolve()
     result = {}
+    ALLOWED_ASSET_KEYS = {
+        'file', 'role', 'enabled', 'cast', 'early_steps', 'sound', 'frame',
+        'sourceVideo', 'kind', 'edit', 'number', 'id', 'preview', 'name', 'type',
+        'isAuto', 'url', 'time', 'subfolder', 'title', 'duration', 'track', 'clipId'
+    }
     for row in rows:
-        if not isinstance(row, dict) or set(row) - {'file', 'role', 'enabled', 'cast', 'early_steps', 'sound'}:
+        if not isinstance(row, dict):
             raise ValueError('Invalid media item')
+        # Filter down to allowed asset keys to prevent unexpected fields from breaking downstream processing
+        row = {k: v for k, v in row.items() if k in ALLOWED_ASSET_KEYS}
         # The character an @ mention added the row for; a continued part keeps one picture per character.
         if 'cast' in row and (set(row['cast'] if isinstance(row['cast'], dict) else ('?',)) != {'id'}
                               or not isinstance(row['cast']['id'], str) or not 0 < len(row['cast']['id']) <= 128):
@@ -86,7 +161,9 @@ def resolve_assets(serialized, input_directory):
         if not row.get('enabled', True):
             continue
         name, role = row.get('file'), row.get('role')
-        if (not isinstance(name, str) or not name or '\x00' in name or '\\' in name
+        if isinstance(name, str):
+            name = name.replace('\\', '/')
+        if (not isinstance(name, str) or not name or '\x00' in name
                 or PurePosixPath(name).is_absolute() or PureWindowsPath(name).drive
                 or '..' in PurePosixPath(name).parts or ':' in name):
             raise ValueError('Media must be a relative file inside ComfyUI input')
@@ -99,8 +176,24 @@ def resolve_assets(serialized, input_directory):
             raise ValueError('Upload or select the missing media file: ' + name)
         kind = media_kind(name)
         if role in ('first', 'last'):
-            if kind != 'image':
-                raise ValueError('First and last frames must be images')
+            if kind == 'video':
+                # Automatic extraction: a video used as a keyframe extracts an image frame.
+                # 'first' slot (transition start) uses the LAST frame of that video by default.
+                # 'last' slot (transition end) uses the FIRST frame of that video by default.
+                which = row.get('frame') or ('last' if role == 'first' else 'first')
+                import hashlib
+                mtime = path.stat().st_mtime_ns if path.is_file() else 0
+                h = hashlib.sha256(f"{str(path)}:{which}:{mtime}".encode()).hexdigest()[:12]
+                cache_dir = root / 'freevideo' / 'extracted_frames'
+                cache_dir.mkdir(parents=True, exist_ok=True)
+                frame_path = cache_dir / f"{path.stem}_{which}_{h}.png"
+                if not frame_path.is_file():
+                    img = extract_video_frame(path, which)
+                    img.save(frame_path, format='PNG')
+                path = frame_path
+                kind = 'image'
+            elif kind != 'image':
+                raise ValueError('First and last frames must be images or videos')
             if role in result:
                 raise ValueError('Select only one ' + role + ' frame')
             result[role] = str(path)
@@ -125,7 +218,43 @@ def resolve_assets(serialized, input_directory):
     return result
 
 
-def continued_assets(serialized):
+def _input_file_exists(name, input_directory):
+    if not input_directory or not isinstance(name, str) or not name:
+        return True
+    name = name.replace('\\', '/')
+    if (PurePosixPath(name).is_absolute() or PureWindowsPath(name).drive
+            or '..' in PurePosixPath(name).parts or ':' in name or '\x00' in name):
+        return False
+    root = Path(input_directory).resolve()
+    path = (root / name).resolve()
+    try:
+        path.relative_to(root)
+    except ValueError:
+        return False
+    return path.is_file()
+
+
+def prune_missing_references(serialized, input_directory):
+    """Drop enabled reference rows whose underlying file in ComfyUI input is gone."""
+    if not input_directory:
+        return serialized
+    try:
+        rows = json.loads(serialized)
+    except (TypeError, ValueError):
+        return serialized
+    if not isinstance(rows, list):
+        return serialized
+    kept, changed = [], False
+    for row in rows:
+        if (isinstance(row, dict) and row.get('enabled', True) is True and row.get('role') == 'reference'
+                and isinstance(row.get('file'), str) and not _input_file_exists(row['file'], input_directory)):
+            changed = True
+            continue
+        kept.append(row)
+    return json.dumps(kept) if changed else serialized
+
+
+def continued_assets(serialized, input_directory=None):
     """The panel rows a continued part uses: enabled image references in panel order, at most three
     (continuation.pick_pictures: with two or more characters, one picture each).
 
@@ -139,6 +268,8 @@ def continued_assets(serialized):
     for row in rows if isinstance(rows, list) else ():
         if (isinstance(row, dict) and row.get('enabled', True) is True and row.get('role') == 'reference'
                 and isinstance(row.get('file'), str)):
+            if not _input_file_exists(row['file'], input_directory):
+                continue
             try:
                 image = media_kind(row['file']) == 'image'
             except ValueError:
@@ -190,11 +321,12 @@ def connect_assets(assets, *, first=None, last=None, reference=None, reference_a
 def sampling_plan(report):
     """The report's sampling plan, with the step cache its first pass used (names High and Max)."""
     from .effort_forecast import report_step_cache
-    plan, cache = report.get('sampling_plan'), report_step_cache(report)
+    plan = report.get('sampling_plan') or (report.get('geometry') or {}).get('sampling_plan')
+    cache = report_step_cache(report)
     return dict(plan, step_cache=cache) if isinstance(plan, dict) and cache else plan
 
 
-def output_summary(report, relative_video):
+def output_summary(report, relative_video, *, video_path=None):
     video = report.get('video', {})
     encoding = report.get('encoding', {})
     ram = report.get('resources', {}).get('ram', {})
@@ -243,6 +375,10 @@ def output_summary(report, relative_video):
             result['encoder_file']['path'] = encoding['encoder']
     if report.get('preview'):
         result['preview_geometry'] = report['preview'].get('geometry')
+        if video_path is not None:
+            from .preview import has_first_pass
+            result['second_pass_available'] = has_first_pass(
+                video_path, native=report.get('device_backend') == 'mps')
     if report.get('device_backend') == 'mps':
         policy = report.get('profile', {}).get('policy', {})
         hardware = report.get('runtime_hardware', {})

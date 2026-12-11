@@ -60,10 +60,19 @@ function popover(menu, summary, onClose = () => {}) {
 }
 
 // The next step of a first-pass preview. `run` reports its own errors and throws.
-export function secondPassAction(t, run) {
-    const button = action('button', t('Run second pass', '继续二采'), 'expand', 'fv-action-primary fv-action-second-pass');
+export function secondPassAction(t, run, {unavailable = false} = {}) {
+    const button = action('button',
+        unavailable ? t('First pass expired', '一采缓存已失效') : t('Run second pass', '继续二采'),
+        'expand',
+        unavailable ? 'fv-action-secondary fv-action-second-pass' : 'fv-action-primary fv-action-second-pass');
     const label = button.lastElementChild;
     let problem;
+    if (unavailable) {
+        button.disabled = true;
+        button.title = t('First-pass data was deleted for this preview. Generate a new preview to use Run second pass.',
+            '该预览的一采数据已失效，请重新生成预览后再使用继续二采。');
+        return button;
+    }
     button.title = t('Continue from this preview to the full-resolution video.',
         '从这个预览继续生成全分辨率视频。');
     button.onclick = async () => {
@@ -135,11 +144,11 @@ export function actionsUnavailable(bar) {
 // `diagnostic` downloads the redacted report (and may offer to send it); a
 // result without one shows no report entry, because the full generation
 // record keeps local paths and is not meant to be shared.
-export function resultActions(record, t, {diagnostic = null, secondPass = null, remove = null, extend = null} = {}) {
+export function resultActions(record, t, {diagnostic = null, secondPass = null, secondPassUnavailable = false, remove = null, extend = null} = {}) {
     const bar = document.createElement('div'); bar.className = 'fv-actions';
-    if (secondPass) bar.append(secondPassAction(t, secondPass));
+    if (secondPass) bar.append(secondPassAction(t, secondPass, {unavailable: secondPassUnavailable}));
     if (record.video) {
-        const download = action('a', t('Download video', '下载视频'), 'download', secondPass ? 'fv-action-secondary' : 'fv-action-primary');
+        const download = action('a', t('Download video', '下载视频'), 'download', (secondPass && !secondPassUnavailable) ? 'fv-action-secondary' : 'fv-action-primary');
         download.href = outputDownloadURL(api, record.video); download.download = '';
         bar.append(download);
     }

@@ -26,6 +26,9 @@
 .fv-studio .fv-effort .fv-effort-name,.fv-effort .fv-effort-name{position:absolute;top:0;left:calc(18px + (100% - 36px) * var(--fv-stop));transform:translateX(-50%);min-height:0;margin:0;padding:0 5px;border:0;border-radius:5px;background:none;box-shadow:none;color:var(--fv-muted,#969a9f);font:500 12px/1.6 var(--fv-font,system-ui);white-space:nowrap;cursor:pointer;transition:color .2s}
 .fv-studio .fv-effort .fv-effort-name:hover,.fv-effort .fv-effort-name:hover{color:var(--fv-ink,#eee);background:none}
 .fv-studio .fv-effort .fv-effort-name[data-active],.fv-effort .fv-effort-name[data-active]{color:var(--fv-tone);font-weight:600}
+.fv-studio .fv-effort .fv-effort-name[data-unavailable],.fv-effort .fv-effort-name[data-unavailable]{color:#6b7280;opacity:.42;cursor:not-allowed}
+.fv-studio .fv-effort .fv-effort-name[data-unavailable]:hover,.fv-effort .fv-effort-name[data-unavailable]:hover{color:#6b7280}
+.fv-effort-stop[data-unavailable]{background:#6b7280;opacity:.3}
 .fv-effort[data-custom=true] .fv-effort-knob{opacity:.5}
 .fv-effort[data-custom=true] .fv-effort-name[data-active]{color:var(--fv-muted,#969a9f);font-weight:500}
 .fv-effort-custom{display:block;margin-top:4px;color:var(--fv-muted,#888);font:11px/1.4 var(--fv-font,system-ui)}

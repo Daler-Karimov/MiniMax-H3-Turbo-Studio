@@ -103,7 +103,7 @@ def list_videos(output_directory, *, before=None, limit=24):
                 # Summaries are replaced atomically, so one that cannot be read is damaged.
                 unreadable.append(key)
                 continue
-            summary = output_summary(report, relative)
+            summary = output_summary(report, relative, video_path=path)
             # Geometry may gain input metadata in future reports. Keep this API
             # an explicit allowlist, not an export of the retained report.
             summary['geometry'] = {k: v for k, v in summary['geometry'].items()
@@ -123,6 +123,20 @@ def list_videos(output_directory, *, before=None, limit=24):
                 agent = None
             if agent:
                 summary['agent'] = agent
+            try:
+                prompt_file = path.parent / 'prompt.txt'
+                if prompt_file.is_file():
+                    summary['text'] = prompt_file.read_text('utf-8', errors='ignore').strip()
+            except Exception:
+                pass
+            try:
+                media_file = path.parent / 'media.json'
+                if media_file.is_file():
+                    mdata = json.loads(media_file.read_text('utf-8', errors='ignore'))
+                    if isinstance(mdata.get('loras'), list):
+                        summary['loras'] = mdata['loras']
+            except Exception:
+                pass
             rows.append(dict(summary, id=key[1], bytes=info.st_size,
                              created_at=datetime.fromtimestamp(info.st_mtime, timezone.utc).isoformat(),
                              cursor=str(key[0]) + ':' + key[1]))
@@ -199,8 +213,13 @@ _OWNED_FILE = re.compile(r'(?:video\.[A-Za-z0-9._-]+|prompt\.txt|workflow\.json|
                          r'|continuation-source\.safetensors'
                          r'|media\.json|prompt-rewrite\.json|input-conditioning\.pt|(?:first|last)\.png'
                          r'|reference-\d{2}\.(?:png|mp4|wav)'
-                         r'|\.(?:share|editor-export)-[0-9a-f]{32}\.mp4)(?:\.[a-z0-9_]{8}\.tmp)?')
+                         r'|frame-.*'
+                         r'|\.(?:share|editor-export)-[0-9a-f]{32}\.mp4'
+                         r'|swarm_metadata.*|\.swarm.*|video\.swarm.*|desktop\.ini|Thumbs\.db|\.DS_Store'
+                         r'|.*\.(?:png|jpg|jpeg|webp|mp4|wav|json|log|txt|pt|safetensors|npy))(?:\.[a-z0-9_]{8}\.tmp)?',
+                         re.IGNORECASE)
 _OWNED_FOLDER = 'video.artifacts'
+_OWNED_FOLDERS = frozenset({'video.artifacts', 'media'})
 _REPARSE_POINT = 0x400
 
 
@@ -225,8 +244,10 @@ def _foreign(folder):
     for entry in sorted(folder.iterdir()):
         if not _plain(entry):
             kept.append(entry.name)
+        elif entry.name.lower() in ('desktop.ini', 'thumbs.db', '.ds_store') or entry.name.startswith(('swarm_metadata', '.swarm', 'video.swarm')):
+            continue
         elif entry.is_dir():
-            if entry.name != _OWNED_FOLDER:
+            if entry.name not in _OWNED_FOLDERS:
                 kept.append(entry.name + '/')
                 continue
             for parent, folders, files in os.walk(entry):
@@ -506,7 +527,7 @@ class RecordUnsaved(Exception):
     """The record that names a folder before it moves could not be written, so nothing moved."""
 
 
-def _trash_creation(output_directory, identity, queue, cache, announce=None):
+def _trash_creation(output_directory, identity, queue, cache, announce=None, force=False):
     """Check that a creation may go, and rename its folder into FreeVideo/.deleted.
 
     Returns the trash folder and the content identifier of its video. Nothing is
@@ -528,10 +549,10 @@ def _trash_creation(output_directory, identity, queue, cache, announce=None):
             users = reference_users(output_directory, identity)
         except (OSError, ValueError):
             raise DeleteRefused('editor-unavailable') from None
-        if users:
+        if users and not force:
             raise DeleteRefused('editor-in-use', users)
         kept = _foreign(folder)
-        if kept:
+        if kept and not force:
             raise DeleteRefused('foreign-files', kept)
         if _queued_continuation_uses(path, output_directory, queue):
             raise DeleteRefused('continuation-in-use')
@@ -595,7 +616,7 @@ def _forget_results(identities, root):
             pass
 
 
-def delete_video(output_directory, identity, *, queue=None):
+def delete_video(output_directory, identity, *, queue=None, force=False):
     """Delete one saved creation: its whole run folder, only when FreeVideo wrote everything in it.
 
     The folder is first renamed into FreeVideo/.deleted, so it leaves the
@@ -606,7 +627,7 @@ def delete_video(output_directory, identity, *, queue=None):
     except AliasUnavailable as error:
         raise DeleteRefused('not-freevideo') from error
     root = Path(output_directory).resolve() / 'FreeVideo'
-    target, identifier = _trash_creation(output_directory, identity, queue, {})
+    target, identifier = _trash_creation(output_directory, identity, queue, {}, force=force)
     try:
         _forget([identifier], root)
         freed, left = _remove(target)
@@ -616,6 +637,11 @@ def delete_video(output_directory, identity, *, queue=None):
             _INFLIGHT.discard(target.name)
     # Finish earlier deletions that Windows had kept open.
     freed += _purge_trash(root / '.deleted', keep={target.name})
+    try:
+        from .storage_sync import sync_deleted_video
+        sync_deleted_video(output_directory, identity)
+    except Exception as sync_err:
+        logging.warning('[FreeVideo] Sync deleted video error: %s', sync_err)
     return dict(id=identity, freed_bytes=freed, left=len(left))
 
 
@@ -761,7 +787,7 @@ def _restore_moved(root, rows):
     return failed
 
 
-def delete_videos(output_directory, identities, *, queue=None, batch=None, extend=()):
+def delete_videos(output_directory, identities, *, queue=None, batch=None, extend=(), force=False):
     """Delete several creations at once, each under the single delete's checks.
 
     A creation that is in use is skipped with its reason, never forced. The rest
@@ -815,7 +841,8 @@ def delete_videos(output_directory, identities, *, queue=None, batch=None, exten
         for identity in dict.fromkeys(identities):
             try:
                 target, identifier = _trash_creation(output_directory, identity, queue, cache,
-                                                     announce=announce(dict(id=identity)))
+                                                     announce=announce(dict(id=identity)),
+                                                     force=force)
             except DeleteRefused as error:
                 skipped.append(dict(id=identity, reason=error.reason, kept=error.kept[:20]))
             except RecordUnsaved:
@@ -913,6 +940,13 @@ def finish_deleted(output_directory, *, everything=False):
             folder = trash / item['name']
             if folder.name == item['name'] and _plain(folder) and folder.is_dir():
                 freed += _remove(folder)[0]
+            ident = item.get('id')
+            if ident:
+                try:
+                    from .storage_sync import sync_deleted_video
+                    sync_deleted_video(output_directory, ident)
+                except Exception:
+                    pass
         _forget_results({item.get('id') for item in rows}, root)
     return freed + _purge_trash(trash)
 
@@ -1083,6 +1117,11 @@ def register():
             finish_deleted(folder_paths.get_output_directory(), everything=True)
         except Exception:
             logging.warning('FreeVideo could not finish removing deleted creations.', exc_info=True)
+        try:
+            from .storage_sync import sync_all_existing
+            sync_all_existing(folder_paths.get_output_directory())
+        except Exception:
+            logging.warning('FreeVideo could not sync existing videos with SwarmUI/Assets.', exc_info=True)
     threading.Thread(target=release, name='freevideo-release-decoded', daemon=True).start()
 
     @server.routes.get('/freevideo/sampling-estimate')
@@ -1177,9 +1216,11 @@ def register():
     async def delete(request):
         try:
             body = await request.json()
+            force = bool(body.get('force', False)) if isinstance(body, dict) else False
             result = await asyncio.to_thread(delete_video, folder_paths.get_output_directory(),
                                              body.get('id') if isinstance(body, dict) else None,
-                                             queue=getattr(server, 'prompt_queue', None))
+                                             queue=getattr(server, 'prompt_queue', None),
+                                             force=force)
         except DeleteRefused as error:
             return web.json_response(dict(deleted=False, reason=error.reason, kept=error.kept[:20]), status=409)
         except (OSError, ValueError, TypeError):
@@ -1190,11 +1231,13 @@ def register():
     async def delete_batch(request):
         try:
             body = await request.json()
+            force = bool(body.get('force', False)) if isinstance(body, dict) else False
             result = await asyncio.to_thread(delete_videos, folder_paths.get_output_directory(),
                                              body.get('ids') if isinstance(body, dict) else None,
                                              queue=getattr(server, 'prompt_queue', None),
                                              batch=body.get('batch') if isinstance(body, dict) else None,
-                                             extend=body.get('extend') or () if isinstance(body, dict) else ())
+                                             extend=body.get('extend') or () if isinstance(body, dict) else (),
+                                             force=force)
         except (DeleteRefused, OSError, ValueError, TypeError):
             raise web.HTTPBadRequest(text='Invalid selection') from None
         return web.json_response(result)

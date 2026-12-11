@@ -3,21 +3,21 @@ import { installNativeErrorGuard } from './native_errors.js';
 import { installTranslateGuard } from './translate_guard.js';
 import { app } from "../../scripts/app.js";
 import { api } from "../../scripts/api.js";
-import { openEditorView } from './editor_loader.js';
+import { openEditorView } from './editor_loader.js?v=20261210-v72';
 import { beginWorkspaceRestore, finishWorkspaceRestore, waitForLauncherRestore } from './workspace_restore.js';
-import { openStudio, loraPanel, loraWarning, promptGuide } from "./studio.js";
-import { createGenerationProgress, referenceTrimText, thermalText, sharedGpuText, encoderFileText, encoderFilePath } from './generation_progress.js';
+import { openStudio, loraPanel, loraWarning, promptGuide } from "./studio.js?v=20261210-v72";
+import { createGenerationProgress, referenceTrimText, thermalText, sharedGpuText, encoderFileText, encoderFilePath } from './generation_progress.js?v=20261120-v22';
 import { createProgressConnection } from './progress_connection.js';
 import { notifyCompatibility } from './compatibility.js';
 import { startUpdateChecks } from './updates.js';
 import { startWhiteboxWorker } from './whitebox_worker.js';
 import { startDoneNotify, askDesktopPermission, DESKTOP_SETTING } from './done_notify.js';
-import { installNavigation, refreshNavigation, preferredView, collapseWorkspaces } from './view_navigation.js';
+import { installNavigation, refreshNavigation, preferredView, collapseWorkspaces } from './view_navigation.js?v=20261210-v72';
 import { isLaunchVisit } from './launch_visit.js';
 import { openFreeVideoWorkflow } from './launcher.js';
 import { agentInterfaceState } from './agent_connect.js';
 import { attachReferencePicker, referenceItems, syncReferencePrompt, referenceInputs, mediaRows } from './prompt_references.js';
-import { expandCast } from './cast_mention.js';
+import { expandCast, syncCharacter } from './cast_mention.js?v=20261209-v55';
 import { outputDownloadURL } from './output_download.js';
 import { shareButton } from './share.js';
 import { reportFileName } from './report_issue.js';
@@ -27,9 +27,10 @@ import { regenerateResult, createSecondPassQueue, enableNode } from './studio_qu
 import { secondPassAction } from './result_actions.js';
 import { openImageEditor, icon } from './image_editor.js';
 import { imageGenerationSupported } from './image_generation.js';
-import { createCastLibrary } from './cast_library.js';
+import { createCastLibrary } from './cast_library.js?v=20261209-v55';
 import { uploadMedia } from './media_upload.js';
 import { issueButton } from './issue_button.js';
+import { broadcastStorageSync } from './storage_sync_client.js';
 
 const languageOverride = typeof location !== 'undefined'
     ? new URLSearchParams(location.search).get('freevideo_lang') : null;
@@ -156,8 +157,18 @@ function mediaPanel(node, mount = null) {
     }
     role.value = 'reference';
     toolbar.append(add, generateImage, addAudio, role, picker, audioPicker); panel.append(toolbar, mode, note, audioHelp, connections, cards);
-    const cast = createCastLibrary({api, text, viewURL, uploadOne});
-    panel.prepend(cast.element);
+    const cast = mount ? null : createCastLibrary({
+        api, text, viewURL, uploadOne,
+        onUpdated: card => {
+            try {
+                const rows = read();
+                if (!rows.some(r => r?.cast?.id === card?.id)) return;
+                const next = syncCharacter(rows, card);
+                if (JSON.stringify(next) !== JSON.stringify(rows)) update(next);
+            } catch {}
+        },
+    });
+    if (cast) panel.prepend(cast.element);
     const read = () => {
         const rows = JSON.parse(serialized.value || "[]");
         if (!Array.isArray(rows) || rows.length > 32) throw new Error(text("Use at most 32 media items", "最多使用 32 个素材"));
@@ -295,9 +306,12 @@ function mediaPanel(node, mount = null) {
             const top = el("div", undefined, "fv-row");
             const enabled = el("input"); enabled.type = "checkbox"; enabled.checked = row.enabled !== false;
             enabled.setAttribute("aria-label", text("Use media", "使用素材")); enabled.onchange = () => { rows[index].enabled = enabled.checked; update(rows); };
-            const label = el("span", row.cast?.name || (row.source || row.file).split("/").pop(), "fv-file"); label.title = row.file;
-            const select = el("select"); select.setAttribute("aria-label", text("Media role", "素材用途"));
             const kind = mediaKind(row.file);
+            const labelText = row.cast?.name
+                ? (kind === "audio" ? `${row.cast.name} · ${text("Voice", "音色")}` : row.cast.name)
+                : (row.source || row.file).split("/").pop();
+            const label = el("span", labelText, "fv-file"); label.title = row.file;
+            const select = el("select"); select.setAttribute("aria-label", text("Media role", "素材用途"));
             for (const [value, title] of (kind === "image" ? [["reference", text("Reference", "参考")], ["first", text("First frame", "首帧")], ["last", text("Last frame", "尾帧")]] : [["reference", text("Reference", "参考")]])) {
                 const option = el("option", title); option.value = value; select.append(option);
             }
@@ -394,7 +408,7 @@ function mediaPanel(node, mount = null) {
     panel.ondragover = event => { event.preventDefault(); event.stopPropagation(); };
     panel.ondrop = event => { event.preventDefault(); event.stopPropagation(); upload(event.dataTransfer.files); };
     panel.onpaste = event => { if (event.clipboardData?.files.length) { event.preventDefault(); event.stopPropagation(); upload(event.clipboardData.files); } };
-    const dispose = () => { window.removeEventListener('freevideo-media', changed); cast.destroy(); };
+    const dispose = () => { window.removeEventListener('freevideo-media', changed); cast?.destroy?.(); };
     if (mount) { mount.append(panel); render(); return dispose; }
     node.freevideoCreateMediaEditor = target => mediaPanel(node, target);
     node.addDOMWidget("freevideo_media", "freevideo_media", panel, {serialize: false, getMinHeight: () => 300, getMaxHeight: () => 520});
@@ -561,7 +575,7 @@ function resultPanel(node) {
             links.append(secondPassAction(text, async () => {
                 try { await node.freevideoUpscaleResult(value); }
                 catch (error) { node.freevideoShowFailure(error); throw error; }
-            }));
+            }, {unavailable: value.second_pass_available === false}));
         }
         if (value.result_cache_hit) {
             const again = el('button', text('Regenerate', '重新生成')); again.type = 'button';
@@ -903,4 +917,8 @@ api.addEventListener('executing', event => {
         if (!node?.freevideoProgress) node?.freevideoShowProgress?.({label: text('Preparing video', '正在准备视频'), reset: true, new_request: true});
         progressConnection.refresh();
     } else for (const node of app.graph?._nodes || []) node.freevideoStopProgress?.();
+});
+
+api.addEventListener('freevideo_storage_sync', event => {
+    if (event.detail) broadcastStorageSync(event.detail);
 });

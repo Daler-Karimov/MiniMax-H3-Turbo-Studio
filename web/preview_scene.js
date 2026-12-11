@@ -4,7 +4,7 @@ export function createPreviewScene(stage, progress, media) {
     const canvas = document.createElement('canvas');
     canvas.className = 'fv-preview-scene'; canvas.setAttribute('aria-hidden', 'true');
     stage.prepend(canvas);
-    const ctx = canvas.getContext('2d', {alpha: false});
+    const ctx = canvas.getContext ? canvas.getContext('2d', {alpha: false}) : null;
     if (!ctx) return () => canvas.remove();
     const reduced = matchMedia('(prefers-reduced-motion: reduce)');
     let width = 0, height = 0, frame = null, last = null, disposed = false;

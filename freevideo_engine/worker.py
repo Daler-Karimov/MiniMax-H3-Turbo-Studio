@@ -649,6 +649,12 @@ def generate(request, resident=None):
         if output_size is not None:
             output_size = (output_size['width'], output_size['height'])
             metrics['output_size'] = dict(width=output_size[0], height=output_size[1])
+        preview_crop = None
+        if request.get('preview') is True and output_size is None:
+            from .two_pass import preview_crop_box
+            preview_crop = preview_crop_box(request.get('sampling_plan'))
+            if preview_crop is not None:
+                metrics['preview_crop'] = dict(preview_crop)
         def keep_audio_lead_in(value):
             if value is not None:
                 continuation_data['audio_lead_in'] = value
@@ -659,7 +665,8 @@ def generate(request, resident=None):
                                      **({'continuation': continuation} if continuation is not None else {}),
                                      **({'audio_lead_in_callback': keep_audio_lead_in}
                                         if continuation is not None and continuation_data is not None else {}),
-                                     model_cache=resident, phase_callback=decode_phase, output_size=output_size, **decoder))
+                                     model_cache=resident, phase_callback=decode_phase, output_size=output_size,
+                                     **({'preview_crop': preview_crop} if preview_crop is not None else {}), **decoder))
         if continuable and continuation_data is not None:
             if continuation is not None:
                 # Every continuation of a film carries its first frame on, used or not: a later

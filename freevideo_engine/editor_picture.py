@@ -312,13 +312,14 @@ def _background(pixels, p):
     return _resize(np.asarray(bed.point([round(i * .7) for i in range(256)] * 3)), width, height)
 
 
-def place(pixels, clip, width, height):
+def place(pixels, clip, width, height, background=None):
     """Place H×W×3 uint8 RGB pixels; return height×width×3 uint8, without mutation.
 
     Quarter turns transpose losslessly before resizing. Other angles compose
     the ordered geometry into one bilinear affine sample to avoid two resamples.
-    A covered output never computes a background. RGB defaults match the old
-    export's reformat/center-crop byte for byte (native YUV decode is upstream).
+    A covered output never computes a background. When ``background`` is passed,
+    non-covering layers composite directly over it instead of a blurred bed.
+    RGB defaults match the old export's reformat/center-crop byte for byte.
     """
     import numpy as np
     from PIL import Image
@@ -340,7 +341,7 @@ def place(pixels, clip, width, height):
         foreground = _resize(image, dw, dh)
         if p['covers']:
             return foreground[-dy:height - dy, -dx:width - dx].copy()
-        result = _background(pixels, p)
+        result = background.copy() if background is not None else _background(pixels, p)
         x0, y0, x1, y1 = max(0, dx), max(0, dy), min(width, dx + dw), min(height, dy + dh)
         if x1 > x0 and y1 > y0:
             result[y0:y1, x0:x1] = foreground[y0 - dy:y1 - dy, x0 - dx:x1 - dx]
@@ -352,11 +353,91 @@ def place(pixels, clip, width, height):
     mask = _coverage(matrix, image.shape[1], image.shape[0], width, height)
     ys, xs = np.nonzero((mask > 0) & (mask < 1))
     foreground[ys, xs] = np.rint(_edge_samples(image, matrix, xs, ys)).astype(np.uint8)
-    background = _background(pixels, p)
+    bed = background if background is not None else _background(pixels, p)
     # Pillow blends in C without several full-size float RGB temporaries. The
     # alpha quantization is at most half a coverage level (<= .5 RGB level).
     alpha = Image.fromarray(np.rint(mask * 255).astype(np.uint8))
-    return np.asarray(Image.composite(Image.fromarray(foreground), Image.fromarray(background), alpha)).copy()
+    return np.asarray(Image.composite(Image.fromarray(foreground), Image.fromarray(bed), alpha)).copy()
+
+
+# Color grading (sparse per-clip sRGB fields; exact match to web/editor_color.js SVG filter).
+COLOR_DEFAULTS = (
+    ('color_brightness', 0, -50, 50),
+    ('color_contrast', 0, -50, 50),
+    ('color_saturation', 0, -100, 100),
+    ('color_gamma', 0, -50, 50),
+    ('color_sharpness', 0, 0, 100),
+    ('color_blur', 0, 0, 100),
+)
+
+
+def _color_fields(clip):
+    clip = clip if isinstance(clip, dict) else {}
+    return tuple(_number(clip.get(key), default, low, high)
+                 for key, default, low, high in COLOR_DEFAULTS)
+
+
+def has_color_grade(clip):
+    return any(v != 0 for v in _color_fields(clip))
+
+
+@lru_cache(maxsize=256)
+def _tone_lut_float(brightness, contrast, gamma):
+    import numpy as np
+    x = np.arange(256, dtype=np.float32) / 255.0
+    if gamma != 0:
+        exponent = 2.0 ** (-gamma / 50.0)
+        x = np.clip(np.power(x, exponent), 0.0, 1.0)
+    if brightness != 0:
+        x = np.clip(x * (1.0 + brightness / 100.0), 0.0, 1.0)
+    if contrast != 0:
+        c = 1.0 + contrast / 100.0
+        x = np.clip((x - 0.5) * c + 0.5, 0.0, 1.0)
+    return x
+
+
+@lru_cache(maxsize=256)
+def _tone_lut_u8(brightness, contrast, gamma):
+    import numpy as np
+    return np.rint(_tone_lut_float(brightness, contrast, gamma) * 255.0).astype(np.uint8)
+
+
+def apply_color_grade(pixels, clip):
+    """Apply sRGB Gamma -> Brightness -> Contrast -> Saturation -> Sharpness -> Blur matching browser SVG filter."""
+    brightness, contrast, saturation, gamma, sharpness, blur = _color_fields(clip)
+    if brightness == 0 and contrast == 0 and saturation == 0 and gamma == 0 and sharpness == 0 and blur == 0:
+        return pixels
+    import numpy as np
+    if brightness != 0 or contrast != 0 or gamma != 0 or saturation != 0:
+        if saturation == 0:
+            out = _tone_lut_u8(brightness, contrast, gamma)[pixels]
+        else:
+            lut = _tone_lut_float(brightness, contrast, gamma)
+            rgb = lut[pixels]
+            s = 1.0 + saturation / 100.0
+            # W3C SVG 1.1 <feColorMatrix type="saturate"/> sRGB luma weights.
+            luma = (0.213 * rgb[..., 0] + 0.715 * rgb[..., 1] + 0.072 * rgb[..., 2])[..., None]
+            out = np.rint(np.clip(luma + s * (rgb - luma), 0.0, 1.0) * 255.0).astype(np.uint8)
+    else:
+        out = pixels
+    if sharpness > 0 or blur > 0:
+        from PIL import Image, ImageFilter
+        scale = max(0.5, min(out.shape[0], out.shape[1]) / 720.0)
+        if sharpness > 0:
+            k = sharpness / 50.0
+            sigma_sharp = 1.0 * scale
+            blurred = np.asarray(
+                Image.fromarray(out).filter(ImageFilter.GaussianBlur(radius=sigma_sharp)),
+                dtype=np.float32,
+            )
+            out = np.rint(np.clip(out.astype(np.float32) * (1.0 + k) - blurred * k, 0.0, 255.0)).astype(np.uint8)
+        if blur > 0:
+            sigma_blur = (blur / 100.0) * 8.0 * scale
+            out = np.asarray(
+                Image.fromarray(out).filter(ImageFilter.GaussianBlur(radius=sigma_blur)),
+                dtype=np.uint8,
+            )
+    return out
 
 
 # Record validation.

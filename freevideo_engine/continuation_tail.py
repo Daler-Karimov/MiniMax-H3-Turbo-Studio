@@ -34,6 +34,25 @@ def _fit(image, width, height):
     return image if image.size == (width, height) else image.resize((width, height), Image.Resampling.LANCZOS)
 
 
+def _fit_first_pass(image, canvas, first, lift=None, crop=None):
+    """Map the ending frame into first-pass coordinates so latent upscale + crop_latents
+    lands 1:1 on `canvas` with zero zoom or aspect-ratio shift."""
+    from PIL import Image
+    import numpy as np
+    if (not isinstance(lift, dict) or not isinstance(crop, dict)
+            or (lift.get('width'), lift.get('height')) == (canvas['width'], canvas['height'])):
+        return _fit(image, first['width'], first['height'])
+    lift_w, lift_h = int(lift['width']), int(lift['height'])
+    left, top = int(crop.get('left', 0)), int(crop.get('top', 0))
+    right = lift_w - left - int(canvas['width'])
+    bottom = lift_h - top - int(canvas['height'])
+    if min(left, top, right, bottom) < 0 or (left == 0 and top == 0 and right == 0 and bottom == 0):
+        return _fit(image, first['width'], first['height'])
+    hi = np.asarray(_fit(image, canvas['width'], canvas['height']))
+    padded = np.pad(hi, ((top, bottom), (left, right), (0, 0)), mode='edge')
+    return Image.fromarray(padded).resize((first['width'], first['height']), Image.Resampling.LANCZOS)
+
+
 def _picture(frame):
     """The frame as an RGB image.
 
@@ -100,11 +119,13 @@ def pending(video_path, canvas):
                 audio_origin=audio_origin(origin), segment=2, audio_latents=AUDIO_TICKS)
 
 
-def read(video_path, canvas, first, directory):
+def read(video_path, canvas, first, directory, *, lift=None, crop=None):
     """The last 22 frames at both pass sizes and the sound under them, as files of this run.
 
-    `first` is the first pass's width and height. A video at another frame rate gives the
-    pictures a 24 fps copy of it would end with. Runs without a GPU.
+    `first` is the first pass's width and height. When `lift` and `crop` are supplied from
+    the two-pass sampling plan, the first-pass frames are edge-padded to `lift` before
+    downscaling to `first` so latent upscaling followed by `crop_latents` preserves exact
+    1:1 framing with zero zoom jump. Runs without a GPU.
     """
     import av
     import numpy as np
@@ -136,11 +157,14 @@ def read(video_path, canvas, first, directory):
         raise ValueError(UNREADABLE) from error
     width, height = images[0].size
     result = {'frames': frames, 'source': {'width': width, 'height': height, 'fps': rate}}
-    for name, size in (('hi', canvas), ('lo', first)):
-        target = directory / ('continuation-tail-%s.npy' % name)
-        np.save(target, np.stack([np.asarray(_fit(image, size['width'], size['height'])) for image in images]),
-                allow_pickle=False)
-        result[name] = str(target)
+    hi_target = directory / 'continuation-tail-hi.npy'
+    np.save(hi_target, np.stack([np.asarray(_fit(image, canvas['width'], canvas['height'])) for image in images]),
+            allow_pickle=False)
+    result['hi'] = str(hi_target)
+    lo_target = directory / 'continuation-tail-lo.npy'
+    np.save(lo_target, np.stack([np.asarray(_fit_first_pass(image, canvas, first, lift=lift, crop=crop)) for image in images]),
+            allow_pickle=False)
+    result['lo'] = str(lo_target)
     target = directory / 'continuation-tail-audio.npy'
     np.save(target, sound, allow_pickle=False)
     result['audio'] = str(target)
@@ -231,13 +255,15 @@ def metadata(identity, canvas, first):
                 chain=dict(segment=1, frame_origin=0, audio_origin=0), context='encoded')
 
 
-def freeze(request, canvas, first, directory, base):
+def freeze(request, canvas, first, directory, base, *, sampling_plan=None):
     """Keep the ending `pending` asked for as files of this run; the worker encodes them."""
     from .continuation_store import video_id
     directory = Path(directory)
     video = request['tail']['video']
     size = lambda value: {key: value[key] for key in ('width', 'height')}
-    tail = read(video, canvas, first, directory)
+    lift = sampling_plan.get('upscale_target') if isinstance(sampling_plan, dict) else None
+    crop = sampling_plan.get('crop') if isinstance(sampling_plan, dict) else None
+    tail = read(video, canvas, first, directory, lift=lift, crop=crop)
     return dict(request, tail=dict(tail, video=video, canvas=size(canvas), first=size(first), base=str(base),
                                    source_id=video_id(video),
                                    snapshot=str((directory / 'continuation-encoded.safetensors').resolve())))

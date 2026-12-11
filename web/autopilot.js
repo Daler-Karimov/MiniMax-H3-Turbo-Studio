@@ -2,15 +2,15 @@ import {createLanAccess} from './lan_access.js';
 // The Agent's own page, beside the studio and the editing view: the card that connects one, then the conversation with it.
 import { api } from '../../scripts/api.js';
 import { agentConnectCard, connectionLabel } from './agent_connect.js';
-import { about, agentChat, jobName } from './autopilot_chat.js';
+import { about, agentChat, jobName } from './autopilot_chat.js?v=20261210-v61';
 import { createRequestAssets } from './request_assets.js';
-import { openEditorView } from './editor_loader.js';
+import { openEditorView } from './editor_loader.js?v=20261210-v72';
 import { closeDialog } from './motion.js';
 import { productVersion } from './updates.js';
 import { openSetup } from './setup.js';
 import { feedbackButton } from './feedback.js';
-import { openExtendEditor, openStudio, showNodes } from './studio.js';
-import { agentTabReady, viewChanged, viewSwitch } from './view_navigation.js';
+import { openExtendEditor, openStudio, showNodes } from './studio.js?v=20261210-v72';
+import { agentTabReady, viewChanged, viewSwitch } from './view_navigation.js?v=20261210-v72';
 import { wordmark } from './wordmark.js';
 
 const languageOverride = typeof location !== 'undefined'

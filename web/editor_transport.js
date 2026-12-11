@@ -1,4 +1,4 @@
-import * as model from './editor_model.js';
+import * as model from './editor_model.js?v=20261210-v72';
 import {addMarker, hasMarker, moveMarker, removeMarker, selectedRange, shuttleRate, setSnapping,
     snappingEnabled, transportSnapPoints} from './editor_transport_model.js';
 
@@ -169,7 +169,7 @@ export function createEditorTransport({element, preview, transport, toolbar, edi
     }
     function playRange() {
         const bounds = selection(); if (!bounds) return {ok: false, reason: 'range'};
-        player.pause(); clock.range = bounds; clock.rate = 1; state.seek(bounds.start); player.play(); refresh();
+        player.pause(); clock.range = bounds; clock.rate = 1; state.seek(bounds.start); player.play(true); refresh();
     }
     function toggleLoop() { clock.loop = !clock.loop; refresh(); }
     function zoom(direction) {

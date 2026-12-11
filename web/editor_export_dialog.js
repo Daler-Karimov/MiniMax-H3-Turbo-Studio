@@ -1,6 +1,6 @@
-import * as model from './editor_model.js';
-import {clipPictureSize, differentPictureShape} from './editor_frame.js';
-import {transportTime} from './editor_player.js';
+import * as model from './editor_model.js?v=20261210-v72';
+import {clipPictureSize, differentPictureShape} from './editor_frame.js?v=20261210-v72';
+import {transportTime} from './editor_player.js?v=20261210-v72';
 import {selectedRange} from './editor_transport_model.js';
 import {isolateDialogKeys, listenDialogKey, routeDialogKey} from './dialog_keys.js';
 
@@ -67,12 +67,13 @@ export const hasSound = (record, range) => record.tracks.some(track => track.kin
 // Q15: seconds of picture still generating with no earlier version; they export as black.
 export function generatingSeconds(record, range) {
     const start = range?.start ?? 0, stop = range ? range.start + range.frames : model.exportFrames(record);
-    const frames = record.tracks[0].clips.filter(clip => !clip.source && ['queued', 'running'].includes(clip.pending))
+    const frames = record.tracks.filter(t => t.kind === 'video').flatMap(t => t.clips)
+        .filter(clip => !clip.source && ['queued', 'running'].includes(clip.pending))
         .reduce((sum, clip) => sum + Math.max(0, Math.min(stop, clip.start + clip.frames) - Math.max(start, clip.start)), 0);
     return Math.ceil(frames / model.FPS);
 }
 function croppedParts(record, sources, range) {
-    return record.tracks[0].clips.filter(clip => clip.fit !== 'contain'
+    return record.tracks.filter(t => t.kind === 'video').flatMap(t => t.clips).filter(clip => clip.fit !== 'contain'
         && (!range || clip.start < range.start + range.frames && clip.start + clip.frames > range.start)
         && differentPictureShape(clipPictureSize(clip, sources), record));
 }

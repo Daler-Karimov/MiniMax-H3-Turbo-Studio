@@ -32,11 +32,15 @@ from .editor_transport import marker_fields
 from .editor_audio import clip_fields, track_fields
 
 FPS = 24
+MAX_VIDEO_TRACKS = 5
+MAX_AUDIO_TRACKS = 5
 MAX_IMPORT_BYTES = 8 * 1024**3
 BODY_BYTES = 8 * 1024 * 1024
 _PROJECT = re.compile(r'e-[0-9a-f]{32}')
 _IMPORT = re.compile(r'[A-Za-z0-9_-]{1,80}')
 _CLIP = re.compile(r'c[1-9][0-9]{0,8}')
+_VIDEO_TRACK = re.compile(r'v([1-9][0-9]*)')
+_AUDIO_TRACK = re.compile(r'a([1-9][0-9]*)')
 _TOKEN = re.compile(r'[A-Za-z0-9_-]{1,128}')
 _REASON = re.compile(r'[a-z_]{1,80}')
 _REF = re.compile(r'[A-Za-z0-9_-]{1,128}')
@@ -186,13 +190,38 @@ def validate(record):
     if not _text(json.dumps(settings, ensure_ascii=False, allow_nan=False, separators=(',', ':')), 1024 * 1024):
         raise ValueError('Settings are too large')
     raw_tracks = record.get('tracks')
-    expected = [('v1', 'video'), ('a1', 'audio'), ('a2', 'audio')]
-    if not isinstance(raw_tracks, list) or len(raw_tracks) not in (2, 3):
+    if not isinstance(raw_tracks, list) or not 2 <= len(raw_tracks) <= MAX_VIDEO_TRACKS + MAX_AUDIO_TRACKS:
         raise ValueError('Invalid tracks')
-    tracks, seen = [], {}
-    for raw_track, (track_id, kind) in zip(raw_tracks, expected):
-        if (not isinstance(raw_track, dict) or raw_track.get('id') != track_id or raw_track.get('kind') != kind
-                or not isinstance(raw_track.get('clips'), list) or len(raw_track['clips']) > 500):
+    tracks, seen, seen_tracks = [], {}, set()
+    seen_audio, video_count, audio_count, prev_num = False, 0, 0, 0
+    for raw_track in raw_tracks:
+        if not isinstance(raw_track, dict) or not isinstance(raw_track.get('id'), str):
+            raise ValueError('Invalid track')
+        track_id, kind = raw_track['id'], raw_track.get('kind')
+        if track_id in seen_tracks:
+            raise ValueError('Invalid track')
+        if kind == 'video':
+            match = _VIDEO_TRACK.fullmatch(track_id)
+            num = int(match.group(1)) if match else 0
+            if seen_audio or not match or not 1 <= num <= MAX_VIDEO_TRACKS or (num <= prev_num if video_count else num != 1):
+                raise ValueError('Invalid track')
+            prev_num = num
+            video_count += 1
+        elif kind == 'audio':
+            match = _AUDIO_TRACK.fullmatch(track_id)
+            num = int(match.group(1)) if match else 0
+            if not seen_audio:
+                if video_count < 1 or num != 1:
+                    raise ValueError('Invalid track')
+                seen_audio, prev_num = True, 0
+            if not match or not 1 <= num <= MAX_AUDIO_TRACKS or num <= prev_num:
+                raise ValueError('Invalid track')
+            prev_num = num
+            audio_count += 1
+        else:
+            raise ValueError('Invalid track')
+        seen_tracks.add(track_id)
+        if not isinstance(raw_track.get('clips'), list) or len(raw_track['clips']) > 500:
             raise ValueError('Invalid track')
         clips, end = [], 0
         for raw in raw_track['clips']:
@@ -308,6 +337,8 @@ def validate(record):
             clips.append(clip)
             seen[identity] = (kind, clip)
         tracks.append(dict(id=track_id, kind=kind, clips=clips, **track_fields(raw_track)))
+    if not 1 <= video_count <= MAX_VIDEO_TRACKS or not 1 <= audio_count <= MAX_AUDIO_TRACKS:
+        raise ValueError('Invalid tracks')
     for kind, clip in seen.values():
         if clip['link'] is not None:
             other = seen.get(clip['link'])
@@ -500,7 +531,177 @@ def save(output_directory, record, create=None, operation=None):
         finally:
             if fresh and staging.exists():
                 shutil.rmtree(staging)
+        if _sync_project_media(path.parent, record, output_directory):
+            retained = validate(record)
+            if operation is not None:
+                retained['_save'] = dict(operation=operation, digest=digest)
+            _write(path, retained, limit=PROJECT_BYTES)
     return record
+
+
+def _comfy_input_dir(output_directory):
+    try:
+        import folder_paths
+        return Path(folder_paths.get_input_directory()).resolve()
+    except Exception:
+        return (Path(output_directory).resolve().parent / 'input').resolve()
+
+
+def _project_media_relpaths(record):
+    """Extract safe ComfyUI-input relative paths from record.settings.media_assets."""
+    settings = record.get('settings') if isinstance(record, dict) else None
+    raw = settings.get('media_assets') if isinstance(settings, dict) else None
+    if not raw:
+        return []
+    try:
+        rows = json.loads(raw) if isinstance(raw, str) else raw
+    except (TypeError, ValueError):
+        return []
+    if not isinstance(rows, list):
+        return []
+    seen, result = set(), []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        name = row.get('file')
+        if not isinstance(name, str) or not name.strip():
+            continue
+        name = name.replace('\\', '/').strip()
+        if (re.fullmatch(r'frame-\d+\.png', name, re.I) or '\x00' in name or ':' in name
+                or PurePosixPath(name).is_absolute() or PureWindowsPath(name).drive
+                or '..' in PurePosixPath(name).parts):
+            continue
+        norm = PurePosixPath(name).as_posix()
+        if norm not in seen:
+            seen.add(norm)
+            result.append(norm)
+    return result
+
+
+def _prune_missing_project_media(input_root, media_root, record):
+    """Drop media_assets rows whose file is absent from both ComfyUI input and project backup."""
+    settings = record.get('settings') if isinstance(record, dict) else None
+    raw = settings.get('media_assets') if isinstance(settings, dict) else None
+    if not raw:
+        return
+    try:
+        rows = json.loads(raw) if isinstance(raw, str) else raw
+    except (TypeError, ValueError):
+        return
+    if not isinstance(rows, list):
+        return
+    kept, changed = [], False
+    for row in rows:
+        if not isinstance(row, dict):
+            kept.append(row)
+            continue
+        name = row.get('file')
+        if not isinstance(name, str) or not name.strip():
+            kept.append(row)
+            continue
+        norm = name.replace('\\', '/').strip()
+        if (re.fullmatch(r'frame-\d+\.png', norm, re.I) or '\x00' in norm or ':' in norm
+                or PurePosixPath(norm).is_absolute() or PureWindowsPath(norm).drive
+                or '..' in PurePosixPath(norm).parts):
+            changed = True
+            continue
+        rel = PurePosixPath(norm).as_posix()
+        src = (input_root / rel).resolve()
+        dst = (media_root / rel).resolve()
+        try:
+            src.relative_to(input_root)
+            dst.relative_to(media_root)
+        except ValueError:
+            changed = True
+            continue
+        if not src.is_file() and not dst.is_file():
+            changed = True
+            continue
+        kept.append(row)
+    if changed:
+        settings['media_assets'] = json.dumps(kept) if isinstance(raw, str) else kept
+    return changed
+
+
+def _sync_project_media(project_dir, record, output_directory):
+    """Persist referenced project media (references, first/last frames) inside projects/<id>/media/."""
+    pruned = False
+    try:
+        input_root = _comfy_input_dir(output_directory)
+        media_root = Path(project_dir).resolve() / 'media'
+        wanted = set(_project_media_relpaths(record))
+        for rel in wanted:
+            src = (input_root / rel).resolve()
+            dst = (media_root / rel).resolve()
+            try:
+                src.relative_to(input_root)
+                dst.relative_to(media_root)
+            except ValueError:
+                continue
+            if src.is_file():
+                if not dst.is_file() or dst.stat().st_size != src.stat().st_size:
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src, dst)
+            elif dst.is_file():
+                src.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(dst, src)
+        pruned = bool(_prune_missing_project_media(input_root, media_root, record))
+        wanted = set(_project_media_relpaths(record))
+        if media_root.is_dir():
+            for existing in list(media_root.rglob('*')):
+                if existing.is_file():
+                    rel = existing.relative_to(media_root).as_posix()
+                    if rel not in wanted:
+                        existing.unlink(missing_ok=True)
+            for folder in sorted((p for p in media_root.rglob('*') if p.is_dir()), reverse=True):
+                try:
+                    if not any(folder.iterdir()):
+                        folder.rmdir()
+                except OSError:
+                    pass
+            try:
+                if not wanted and not any(media_root.iterdir()):
+                    media_root.rmdir()
+            except OSError:
+                pass
+    except Exception:
+        _LOG.warning('Project media sync failed; continuing.')
+    return pruned
+
+
+def _restore_project_media(project_dir, record, output_directory):
+    """Restore backed-up project media files into ComfyUI input when opening a project."""
+    try:
+        input_root = _comfy_input_dir(output_directory)
+        media_root = Path(project_dir).resolve() / 'media'
+        if media_root.is_dir():
+            for backed in media_root.rglob('*'):
+                if not backed.is_file():
+                    continue
+                rel = backed.relative_to(media_root).as_posix()
+                target = (input_root / rel).resolve()
+                try:
+                    target.relative_to(input_root)
+                except ValueError:
+                    continue
+                if not target.is_file():
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(backed, target)
+        # Also back up any referenced files currently only in ComfyUI input
+        for rel in _project_media_relpaths(record):
+            src = (input_root / rel).resolve()
+            dst = (media_root / rel).resolve()
+            try:
+                src.relative_to(input_root)
+                dst.relative_to(media_root)
+            except ValueError:
+                continue
+            if src.is_file() and not dst.is_file():
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dst)
+        _prune_missing_project_media(input_root, media_root, record)
+    except Exception:
+        _LOG.warning('Project media restore failed; continuing.')
 
 
 def _projects(root, *, strict=False):
@@ -595,6 +796,7 @@ def list_projects(root):
 def load(root, identity):
     with _STATE:
         record = _read_project(root, identity)
+        _restore_project_media(_project_path(root, identity).parent, record, root)
     return dict(project=record, sources=sources(root, references(record)))
 
 
@@ -724,9 +926,16 @@ def sources(root, keys):
                 info['path'] = path.relative_to(Path(root).resolve()).as_posix()
             if path.stat().st_size == 0:
                 raise ValueError('Empty media')
-            if source['kind'] == 'work':
+            req_data = None
+            if source['kind'] in ('work', 'generated') and relative:
                 report = _safe(root, Path(relative).with_suffix('.request.json').as_posix())
-                if _read_json(report, 4 * 1024**2).get('success') is not True:
+                if report.is_file():
+                    try:
+                        req_data = _read_json(report, 4 * 1024**2)
+                    except Exception:
+                        req_data = None
+            if source['kind'] == 'work':
+                if not isinstance(req_data, dict) or req_data.get('success') is not True:
                     raise ValueError('Creation is incomplete')
             media = probe(path)
             if source['kind'] == 'work':
@@ -747,14 +956,38 @@ def sources(root, keys):
                     library_id = source['id']
                 if library_id and _work(library_id):
                     # The existing endpoint requires a complete request receipt.
-                    receipt = _safe(root, Path(relative).with_suffix('.request.json').as_posix())
                     _safe(root, Path(relative).with_suffix('.thumbnail.jpg').as_posix())
-                    if receipt.is_file() and _read_json(receipt, 4 * 1024**2).get('success') is True:
+                    if isinstance(req_data, dict) and req_data.get('success') is True:
                         cover = '/freevideo/library/thumbnail?' + urlencode(dict(id=library_id))
                 if cover is None:
                     cover = '/freevideo/editor/thumbnail?' + urlencode(dict(key=key))
             info.update(media, video=address if media['has_video'] else None, audio=address if media['has_audio'] else None,
                         thumbnail=cover, missing=False)
+            if isinstance(req_data, dict):
+                sp = (req_data.get('geometry') or {}).get('sampling_plan') or req_data.get('sampling_plan')
+                if isinstance(sp, dict):
+                    info['sampling'] = {
+                        'two_pass': bool(sp.get('enabled')),
+                        'base_steps': sp.get('base_steps'),
+                        'refine_steps': sp.get('refine_steps'),
+                        'scale': sp.get('scale', 2) if sp.get('enabled') else 2,
+                        'first': sp.get('first') if isinstance(sp.get('first'), dict) else None,
+                    }
+                if req_data.get('preview'):
+                    from .preview import has_first_pass
+                    info['preview'] = True
+                    info['preview_width'] = media['width']
+                    info['preview_height'] = media['height']
+                    target_geo = req_data.get('output_size') or req_data.get('geometry') or {}
+                    if target_geo.get('width') and target_geo.get('height'):
+                        info['width'] = int(target_geo['width'])
+                        info['height'] = int(target_geo['height'])
+                    info['second_pass_available'] = has_first_pass(
+                        path, native=req_data.get('device_backend') == 'mps')
+                    if isinstance(req_data.get('preview'), dict) and req_data['preview'].get('geometry'):
+                        info['preview_geometry'] = req_data['preview']['geometry']
+                elif req_data.get('upscaled_preview'):
+                    info['upscaled_preview'] = True
         except Exception:
             # Missing/unreadable/linked media is a local placeholder, not a failed project load.
             pass
@@ -1057,6 +1290,7 @@ class ImportManager:
         try:
             transcode(self.root, identity)
         except Exception as error:
+            _LOG.exception('Editor transcode failed for import %s', identity)
             # A full disk is not the file's fault, so the page says so instead of listing formats.
             reason = _disk_full(error).get('reason', 'unreadable')
             try:
@@ -1176,17 +1410,26 @@ def waveform(root, key, points=200):
     return result
 
 
+def _is_loopback(hostname):
+    if not hostname:
+        return False
+    h = hostname.lower()
+    return h in ('localhost', '127.0.0.1', '::1', '[::1]') or h.startswith('127.')
+
+
 def _local_page(request):
     """Keep normal same-origin requests; reject cross-site browser requests."""
     headers = request.headers
-    if headers.get('Sec-Fetch-Site') == 'cross-site':
-        return False
     origin = headers.get('Origin')
     if origin is None:
         return True  # Same-origin GET/video requests usually have no Origin.
     try:
         parsed = urlsplit(origin)
         host = urlsplit('//' + request.host)
+        if _is_loopback(parsed.hostname) and _is_loopback(host.hostname):
+            return True
+        if headers.get('Sec-Fetch-Site') == 'cross-site':
+            return False
         return (parsed.scheme in ('http', 'https') and parsed.scheme == request.scheme and not parsed.username
                 and not parsed.password and not parsed.path and not parsed.query and not parsed.fragment
                 and parsed.hostname == host.hostname
@@ -1196,8 +1439,6 @@ def _local_page(request):
 
 
 def _same_origin_audio(request):
-    if request.headers.get('Sec-Fetch-Site') in ('same-site', 'cross-site'):
-        return False
     if not _local_page(request):
         return False
     referer = request.headers.get('Referer')
@@ -1205,6 +1446,10 @@ def _same_origin_audio(request):
         try:
             page = urlsplit(referer)
             origin = urlsplit(request.scheme + '://' + request.host)
+            if _is_loopback(page.hostname) and _is_loopback(origin.hostname):
+                return True
+            if request.headers.get('Sec-Fetch-Site') in ('same-site', 'cross-site'):
+                return False
             return (page.scheme == origin.scheme and page.hostname == origin.hostname
                     and (page.port or (443 if page.scheme == 'https' else 80)) ==
                         (origin.port or (443 if origin.scheme == 'https' else 80))
@@ -1238,29 +1483,62 @@ def register():
     manager = ImportManager(folder_paths.get_output_directory())
     server._freevideo_editor = manager
     previews = asyncio.Semaphore(1)
+    registered_options = set()
 
     def endpoint(method, path):
         def decorate(handler):
             async def guarded(request):
+                origin = request.headers.get('Origin', '')
+                cors_headers = dict(_HEADERS)
+                if origin:
+                    cors_headers['Access-Control-Allow-Origin'] = origin
+                    cors_headers['Access-Control-Allow-Credentials'] = 'true'
+                    cors_headers['Access-Control-Allow-Headers'] = '*'
+                    cors_headers['Access-Control-Allow-Methods'] = 'GET, POST, OPTIONS, DELETE'
                 if not _local_page(request):
-                    return web.json_response(dict(error='Local page required'), status=403, headers=_HEADERS)
+                    return web.json_response(dict(error='Local page required'), status=403, headers=cors_headers)
                 try:
-                    return await handler(request)
+                    resp = await handler(request)
+                    if hasattr(resp, 'headers') and origin:
+                        resp.headers.setdefault('Access-Control-Allow-Origin', origin)
+                        resp.headers.setdefault('Access-Control-Allow-Credentials', 'true')
+                    return resp
                 except DeleteRefused as error:
-                    return web.json_response(dict(error='Cannot delete this edit', reason=error.reason), status=409, headers=_HEADERS)
+                    return web.json_response(dict(error='Cannot delete this edit', reason=error.reason), status=409, headers=cors_headers)
                 except Conflict as error:
-                    return web.json_response(dict(revision=error.revision, **({'id': error.identity} if error.identity else {})), status=409, headers=_HEADERS)
+                    return web.json_response(dict(revision=error.revision, **({'id': error.identity} if error.identity else {})), status=409, headers=cors_headers)
                 except TooLarge:
-                    return web.json_response(dict(error='Editor request is too large'), status=413, headers=_HEADERS)
+                    return web.json_response(dict(error='Editor request is too large'), status=413, headers=cors_headers)
                 except FileNotFoundError:
-                    return web.json_response(dict(error='Editor item unavailable'), status=404, headers=_HEADERS)
+                    return web.json_response(dict(error='Editor item unavailable'), status=404, headers=cors_headers)
                 except OSError as error:
-                    return web.json_response(dict(saved=False, retry=True, **_disk_full(error)), status=503, headers=_HEADERS)
-                except (ValueError, TypeError, KeyError, RecursionError):
-                    return web.json_response(dict(error='Invalid editor request'), status=400, headers=_HEADERS)
+                    return web.json_response(dict(saved=False, retry=True, **_disk_full(error)), status=503, headers=cors_headers)
+                except (ValueError, TypeError, KeyError, RecursionError) as error:
+                    detail = str(error)[:120] if isinstance(error, ValueError) else type(error).__name__
+                    _LOG.warning('Editor request %s %s rejected (400): %s', request.method, request.path, detail)
+                    return web.json_response(dict(error='Invalid editor request', detail=detail), status=400, headers=cors_headers)
                 except Exception:
-                    return web.json_response(dict(error='Editor media unavailable'), status=404, headers=_HEADERS)
+                    return web.json_response(dict(error='Editor media unavailable'), status=404, headers=cors_headers)
+
             getattr(server.routes, method)(path)(guarded)
+
+            already_has_options = any(r.method == 'OPTIONS' and getattr(r, 'path', None) == path for r in server.routes if isinstance(r, web.RouteDef))
+            if path not in registered_options and not already_has_options:
+                registered_options.add(path)
+                async def options_handler(request):
+                    origin = request.headers.get('Origin', '')
+                    headers = dict(_HEADERS)
+                    if origin:
+                        headers['Access-Control-Allow-Origin'] = origin
+                        headers['Access-Control-Allow-Credentials'] = 'true'
+                        headers['Access-Control-Allow-Headers'] = '*'
+                        headers['Access-Control-Allow-Methods'] = 'GET, POST, OPTIONS, DELETE'
+                    return web.Response(status=204, headers=headers)
+                try:
+                    server.routes.options(path)(options_handler)
+                except Exception:
+                    pass
+
             return guarded
         return decorate
 

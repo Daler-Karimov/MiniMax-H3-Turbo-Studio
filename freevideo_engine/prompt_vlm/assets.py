@@ -28,6 +28,23 @@ def catalog():
     raise missing
 
 
+def find_gguf(root):
+    """Find a local GGUF model in models/prompt-vlm or any subfolder."""
+    base = Path(root) / 'models' / 'prompt-vlm'
+    if base.is_dir():
+        for path in base.glob('*.gguf'):
+            if 'mmproj' in path.name.lower():
+                continue
+            if path.is_file() and path.stat().st_size > 100 * 1024 * 1024:
+                return path
+        for path in base.glob('*/*.gguf'):
+            if 'mmproj' in path.name.lower():
+                continue
+            if path.is_file() and path.stat().st_size > 100 * 1024 * 1024:
+                return path
+    return None
+
+
 def available():
     """False while the model list cannot be read; nothing can be described or offered then."""
     try:
@@ -38,6 +55,9 @@ def available():
 
 
 def directory(root):
+    gguf = find_gguf(root)
+    if gguf is not None:
+        return gguf.parent
     spec = catalog()
     return Path(root) / 'models' / 'prompt-vlm' / spec['revision']
 
@@ -47,12 +67,16 @@ def ready(root):
 
     Files whose modified time moved are checked by content once, in the
     background; this returns False until that check has accepted them."""
+    if find_gguf(root) is not None:
+        return True
     return _state(root, wait=False)
 
 
 def settle(root):
     """Same answer, but a moved modified time is checked by content in the
     calling thread. For request handlers, never for a UI thread or under a lock."""
+    if find_gguf(root) is not None:
+        return True
     return ready(root) or _state(root, wait=True)
 
 
@@ -98,6 +122,8 @@ def checking(root):
 
     A cheap look at the same file identity ready() uses, for a page that must not
     call the model missing, or offer its download, in the meantime."""
+    if find_gguf(root) is not None:
+        return False
     try:
         spec, folder = catalog(), directory(root)
         receipt = json.loads((folder / 'verified.json').read_text(encoding='utf-8'))

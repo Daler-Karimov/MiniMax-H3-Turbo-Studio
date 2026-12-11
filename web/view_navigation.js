@@ -6,7 +6,7 @@ import { feedbackButton } from './feedback.js';
 import { wordmark } from './wordmark.js';
 import { createUpdateNotice, createVersionInfo } from './updates.js';
 import { makeMovable } from './toolbar_position.js';
-import { openEditorView } from './editor_loader.js';
+import { openEditorView } from './editor_loader.js?v=20261210-v72';
 
 const languageOverride = typeof location !== 'undefined'
     ? new URLSearchParams(location.search).get('freevideo_lang') : null;
@@ -61,14 +61,14 @@ export function agentTabReady(answer, recheck = null) {
 
 // The Autopilot page loads on demand, as the editing view does; a failure leaves the current view as it is.
 export async function openAutopilot(node, options) {
-    try { return (await import('./autopilot.js')).openAutopilotView(node, options); }
+    try { return (await import('./autopilot.js?v=20261210-v72')).openAutopilotView(node, options); }
     catch (error) { console.warn('FreeVideo autopilot view:', error); return null; }
 }
 
 export function viewSwitch(view, onStudio, onNodes, onEditor, onAutopilot) {
     const group = document.createElement('div'); group.className = 'fv-view-switch';
     group.setAttribute('role', 'group'); group.setAttribute('aria-label', t('FreeVideo view', 'FreeVideo 视图'));
-    for (const [id, label, action] of [['studio', t('Create', '创作面板'), onStudio], ['nodes', t('Nodes', '节点视图'), onNodes], ['editor', t('Edit', '剪辑视图'), onEditor],
+    for (const [id, label, action] of [['studio', t('Create', '创作面板'), onStudio], ['nodes', t('Nodes', '节点视图'), onNodes], ['editor', t('Studio', '工作室'), onEditor],
         ['autopilot', t('Autopilot', 'AI 全自动'), onAutopilot]]) {
         const button = document.createElement('button'); button.type = 'button';
         const text = document.createElement('span'); text.textContent = label; button.append(text);
@@ -88,7 +88,7 @@ export function viewSwitch(view, onStudio, onNodes, onEditor, onAutopilot) {
     return group;
 }
 
-const generateNodes = () => (app.graph?._nodes || []).filter(n => n.comfyClass === 'FreeVideoGenerate' || n.type === 'FreeVideoGenerate');
+const generateNodes = () => (app.graph?._nodes || app.graph?.nodes || []).filter(n => n.comfyClass === 'FreeVideoGenerate' || n.type === 'FreeVideoGenerate');
 
 // A workflow without a FreeVideo node is the user's own: nothing of ours stays over it.
 // Each workspace listens for this and closes itself.
@@ -129,12 +129,36 @@ export function installNavigation(openStudio, agent = false, {openWorkflow = nul
     // The whole bar drags like a window; these dots say so on hover.
     const grip = document.createElement('span'); grip.className = 'fv-view-grip'; grip.setAttribute('aria-hidden', 'true');
     const brand = wordmark();
+    const findGenerateNode = () => {
+        const check = n => Boolean(n && (
+            n.comfyClass === 'FreeVideoGenerate' ||
+            n.type === 'FreeVideoGenerate' ||
+            n.title === 'FreeVideo · Generate & Preview' ||
+            n.title === 'FreeVideo - Execute & Preview' ||
+            (typeof n.title === 'string' && n.title.includes('FreeVideo') && n.title.includes('Generate'))
+        ));
+        const focused = Object.values(app.canvas?.selected_nodes || {}).find(check);
+        if (focused) return focused;
+        if (selected && check(selected)) {
+            const all = app.graph?._nodes || app.graph?.nodes || [];
+            if (all.includes(selected)) return selected;
+        }
+        const all = app.graph?._nodes || app.graph?.nodes || [];
+        return all.find(check) || null;
+    };
     const choose = (action, create = false) => {
-        const focused = Object.values(app.canvas?.selected_nodes || {}).find(n => (app.graph?._nodes || []).includes(n)
-            && (n.comfyClass === 'FreeVideoGenerate' || n.type === 'FreeVideoGenerate'));
         refreshNavigation();
-        let node = focused || selected;
-        if (!node && create) {
+        let node = findGenerateNode();
+        if (node) {
+            selected = node;
+            try {
+                return action(node, false);
+            } catch (err) {
+                console.warn('FreeVideo navigation action:', err);
+                return null;
+            }
+        }
+        if (create) {
             // The user's own workflow stays as it is: FreeVideo gets a workflow of its own.
             return (async () => {
                 try {
@@ -142,6 +166,7 @@ export function installNavigation(openStudio, agent = false, {openWorkflow = nul
                     const first = !opening;
                     opening ||= Promise.resolve(openWorkflow?.()).finally(() => { opening = null; });
                     node = await opening;
+                    if (!node) node = findGenerateNode();
                     if (!node) throw new Error('FreeVideo workflow unavailable');
                     selected = node;
                     return await action(node, first);
@@ -153,7 +178,6 @@ export function installNavigation(openStudio, agent = false, {openWorkflow = nul
                 }
             })();
         }
-        if (node) return action(node, false);
     };
     const settings = document.createElement('button'); settings.type = 'button';
     settings.textContent = t('Settings', '设置'); settings.className = 'fv-view-settings'; settings.onclick = openSetup;

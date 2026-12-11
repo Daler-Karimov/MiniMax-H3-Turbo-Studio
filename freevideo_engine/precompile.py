@@ -37,9 +37,9 @@ from .monitoring import save
 # default prompt encodes to 460 tokens.
 DEFAULT_SHAPE = dict(task='t2va', width=1344, height=768, frames=243, two_pass=True,
                      base_steps=8, refine_steps=3, text_tokens=(460,))
-# Medium starts from a larger first pass, which is another canvas to compile. An
+# Medium starts from a larger first pass (1.2x upscale), which is another canvas to compile. An
 # installation with no request on record has not shown which level it uses.
-MEDIUM_SHAPE = dict(DEFAULT_SHAPE, upscale_factor=1.5)
+MEDIUM_SHAPE = dict(DEFAULT_SHAPE, upscale_factor=1.2)
 DEFAULT_SHAPES = [DEFAULT_SHAPE, MEDIUM_SHAPE]
 SHAPES = 2
 LENGTHS = 2

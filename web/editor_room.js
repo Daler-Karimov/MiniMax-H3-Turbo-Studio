@@ -1,33 +1,37 @@
 // Shared copy and placement rules; the model owns gap/suffix/rollback arithmetic.
-import * as model from './editor_model.js';
-import {isText, assertUnlocked} from './editor_text_model.js';
-import {EditError, insertionAt, makeRoom} from './editor_model.js';
+import * as model from './editor_model.js?v=20261210-v72';
+import {isText, assertUnlocked} from './editor_text_model.js?v=20261210-v72';
+import {EditError, insertionAt, makeRoom} from './editor_model.js?v=20261210-v72';
 
 const end = clip => clip.start + clip.frames;
 const busy = clip => ['queued', 'running'].includes(clip.pending);
 const all = record => record.tracks.flatMap(track => track.clips);
 
 export function pasteRoom(record, entries, at, placeAudio) {
-    const video = entries.some(item => item.kind === 'video');
+    const videoEntries = entries.filter(item => item.kind === 'video');
+    const video = videoEntries.length > 0;
+    const videoTrackFor = item => record.tracks.some(track => track.id === item.track && track.kind === 'video') ? item.track : 'v1';
+    for (const item of videoEntries) item.track = videoTrackFor(item);
     for (const {clip} of entries) clip.start += at;
     // Text alone stays where it is pasted; landing on existing text refuses the whole paste (pasteContent).
     if (!entries.some(item => ['video', 'audio'].includes(item.kind))) return record;
     // Preserve an available audio lane before considering a displaced suffix.
     try { placeAudio(record, entries); } catch (error) { if (error.code !== 'overlap') throw error; }
-    const anchor = video ? 'v1' : entries[0].track;
+    const anchor = video ? videoEntries[0].track : entries[0].track;
     const start = record.tracks.some(track => track.id === anchor) ? insertionAt(record, anchor, at) : at;
     for (const {clip} of entries) clip.start += start - at;
     const frames = Math.max(...entries.map(({clip}) => clip.start + clip.frames)) - start;
-    const pictureRoom = makeRoom(record, start, frames, {tracks: video ? ['v1'] : []});
+    const videoTracks = [...new Set(videoEntries.map(item => item.track))];
+    const pictureRoom = makeRoom(record, start, frames, {tracks: videoTracks});
     try { placeAudio(pictureRoom, entries); return pictureRoom; } catch (error) {
         if (error.code !== 'overlap') throw error;
-        // Crossing content is fixed. Later content can yield, but cannot force
-        // a third audio lane or displace a crossing soundtrack.
+        // Crossing content is fixed. Later content can yield, but cannot exceed
+        // the audio lane limit or displace a crossing soundtrack.
         try { placeAudio({...record, tracks: record.tracks.map(track => ({...track,
             clips: track.clips.filter(clip => clip.start < start)}))}, entries); }
         catch (error) { if (error.code === 'overlap') throw new EditError('audio_full'); throw error; }
     }
-    const tracks = entries.map(item => item.kind === 'video' ? 'v1' : item.track);
+    const tracks = [...new Set(entries.filter(item => ['video', 'audio'].includes(item.kind)).map(item => item.track))];
     const next = makeRoom(record, start, frames, {tracks});
     placeAudio(next, entries);
     return next;
@@ -43,42 +47,30 @@ export function copyContent(record, ids) {
     for (const {clip} of clips) {
         clip.start -= start; clip.versions = []; clip.pending = clip.reason = clip.job = null;
         // A shot reference names one part; a copy keeps its description and version origin but not the reference.
-        delete clip.target_frames; delete clip.ref;
+        delete clip.target_frames; delete clip.ref; delete clip.detached_from;
     }
     return {clips};
 }
-// Two audio lanes are a two-colour interval graph. Fixed existing intervals
-// constrain the colour; free components prefer their original lanes. This also
-// handles a long copied interval whose shorter companion must change lanes.
+// Assign pasted audio clips to free lanes (a1..aN), preferring each clip's original lane.
 export function placeAudio(record, entries) {
-    const nodes = record.tracks.filter(track => track.kind === 'audio').flatMap(track => track.clips.map(clip =>
-        ({clip, preferred: track.id === 'a1' ? 0 : 1, fixed: true, neighbors: []})));
-    nodes.push(...entries.filter(item => item.kind === 'audio').map(item =>
-        ({clip: item.clip, preferred: item.track === 'a1' ? 0 : 1, item, neighbors: []})));
-    nodes.sort((a, b) => a.clip.start - b.clip.start);
-    let active = [];
-    for (const node of nodes) {
-        active = active.filter(other => end(other.clip) > node.clip.start);
-        if (active.length > 1) throw new model.EditError('overlap');
-        for (const other of active) { node.neighbors.push(other); other.neighbors.push(node); }
-        active.push(node);
+    const audioEntries = entries.filter(item => item.kind === 'audio').sort((a, b) => a.clip.start - b.clip.start);
+    if (!audioEntries.length) return;
+    const existing = record.tracks.filter(track => track.kind === 'audio');
+    const laneIds = existing.map(track => track.id);
+    for (let n = 2; n <= model.MAX_AUDIO_TRACKS; n++) {
+        const id = `a${n}`;
+        if (!laneIds.includes(id)) laneIds.push(id);
     }
-    for (const root of nodes) {
-        if (root.colour !== undefined) continue;
-        root.colour = 0;
-        const component = [root]; let required = null;
-        for (let i = 0; i < component.length; i++) {
-            const node = component[i];
-            if (node.fixed) {
-                const flip = node.colour ^ node.preferred;
-                if (required !== null && required !== flip) throw new model.EditError('overlap');
-                required = flip;
-            }
-            for (const other of node.neighbors) if (other.colour === undefined) { other.colour = 1 - node.colour; component.push(other); }
-        }
-        const preference = component.reduce((sum, node) => sum + (node.colour === node.preferred ? 1 : -1), 0);
-        const flip = required ?? (preference < 0 ? 1 : 0);
-        for (const node of component) if (node.item) node.item.track = (node.colour ^ flip) ? 'a2' : 'a1';
+    const locked = new Set(existing.filter(track => track.locked).map(track => track.id));
+    const occupied = new Map(laneIds.map(id => [id, [...(existing.find(t => t.id === id)?.clips || [])]]));
+    const fits = (laneId, clip) => !locked.has(laneId)
+        && !occupied.get(laneId).some(other => other.start < end(clip) && end(other) > clip.start);
+    for (const item of audioEntries) {
+        const order = [item.track, ...laneIds.filter(id => id !== item.track)].filter(id => occupied.has(id));
+        const chosen = order.find(id => fits(id, item.clip));
+        if (!chosen) throw new model.EditError('overlap');
+        item.track = chosen;
+        occupied.get(chosen).push(item.clip);
     }
 }
 export function pasteContent(record, content, at) {
@@ -93,14 +85,14 @@ export function pasteContent(record, content, at) {
         // A copy continues only what was copied with it.
         if (clip.follows !== undefined) { if (ids.has(clip.follows)) clip.follows = ids.get(clip.follows); else delete clip.follows; }
         if (clip.part) { if (!parts.has(clip.part)) parts.set(clip.part, `c${++next.serial}`); clip.part = parts.get(clip.part); }
-        if (item.kind === 'video') item.track = 'v1';
+        if (item.kind === 'video' && !next.tracks.some(track => track.id === item.track && track.kind === 'video')) item.track = 'v1';
         let track = next.tracks.find(track => track.id === item.track);
         if (!track) { track = {id: item.track, kind: item.kind, clips: []}; next.tracks.push(track); }
         assertUnlocked(next, track.clips.map(c => c.id));
         if (isText(clip) && track.clips.some(other => other.start < end(clip) && end(other) > clip.start)) throw new EditError('overlap');
         track.clips.push(clip);
     }
-    next.tracks.sort((a,b) => ['v1','a1','a2','t1','s1'].indexOf(a.id) - ['v1','a1','a2','t1','s1'].indexOf(b.id));
+    next.tracks.sort(model.compareTracks);
     next.tracks.forEach(track => track.clips.sort((a, b) => a.start - b.start));
     return {record: model.parse(next), ids: [...ids.values()], end: Math.max(...entries.map(item => end(item.clip)))};
 }

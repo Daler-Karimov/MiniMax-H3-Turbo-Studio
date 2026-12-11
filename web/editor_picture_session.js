@@ -1,6 +1,6 @@
 // One ephemeral transaction shared by controls and preview; never saved in records.
-import {find, setPicture} from './editor_model.js';
-import {PICTURE_DEFAULTS, pictureFields} from './editor_picture_fields.js';
+import {find, setPicture} from './editor_model.js?v=20261210-v72';
+import {PICTURE_DEFAULTS, pictureFields} from './editor_picture_fields.js?v=20261210-v72';
 const sessions = new WeakMap();
 export function pictureSession(state, t) {
     if (sessions.has(state)) return sessions.get(state);
@@ -18,13 +18,19 @@ export function pictureSession(state, t) {
         },
         selected() {
             const ids = state.selection?.kind === 'clip' ? state.selection.ids : [];
-            return state.record.tracks[0].clips.find(c => c.source && ids.includes(c.id)
-                && ids.every(id => id === c.id || id === c.link)) || null;
+            return state.record.tracks.filter(t => t.kind === 'video').flatMap(t => t.clips)
+                .find(c => c.source && ids.includes(c.id) && ids.every(id => id === c.id || id === c.link)) || null;
         },
         output(clip) { return !!clip && (panelOpen && session.selected()?.id === clip.id || draft?.id === clip.id); },
-        previewRow(row, position) {
-            const clip = panelOpen ? session.selected() : draft && find(state.record, draft.id);
-            return clip ? {clip, frame: clip.in + Math.max(0, Math.min(clip.frames - 1, position - clip.start))} : row;
+        previewRow(row, position, playing = false) {
+            if (playing) return row;
+            if (draft) {
+                const clip = find(state.record, draft.id);
+                if (clip) return {clip, frame: clip.in + Math.max(0, Math.min(clip.frames - 1, position - clip.start))};
+            }
+            if (row) return row;
+            const clip = panelOpen ? session.selected() : null;
+            return clip ? {clip, frame: clip.in + Math.max(0, Math.min(clip.frames - 1, position - clip.start))} : null;
         },
         editReason(clip) {
             if (!clip?.source) return t('This part has no video', '这一段没有画面');

@@ -1,4 +1,4 @@
-import {attemptClip, find} from './editor_model.js';
+import {attemptClip, find} from './editor_model.js?v=20261210-v72';
 import {createErrorReport} from './error_panel.js';
 import {saveReport, showReportTip, focusReportTip, reportIssue} from './report_issue.js';
 import {productVersion} from './updates.js';

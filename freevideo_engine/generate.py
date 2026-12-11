@@ -77,18 +77,24 @@ def child(command, env, descriptor, log, *, ram_budget_bytes=None, gpu=None, on_
                             telemetry['ram_budget_warning'] = dict(pressure)
                             print(json.dumps(dict(event='ram_budget_warning', **pressure)), flush=True)
                     if pressure['enforced_reasons']:
-                        detail = ''
-                        if pressure.get('commit_available_bytes') is not None:
-                            if pressure.get('physical_available_bytes') is not None:
-                                detail = ' Physical RAM available %.2f GiB;' % (pressure['physical_available_bytes']/2**30)
-                            detail += ' Windows commit headroom %.3f GiB.' % (pressure['commit_available_bytes']/2**30)
-                            if pressure['commit_available_bytes'] <= pressure['emergency_floor_bytes']:
-                                detail += ' Windows commit headroom exhausted; this is separate from physical RAM usage.'
-                        raise MemoryError(('RAM guard: %s. Working RAM %.2f GiB / budget %.2f GiB; '
-                            'available physical/commit headroom %.2f GiB / emergency floor %.3f GiB.' %
-                            (', '.join(pressure['enforced_reasons']), pressure['working_bytes']/2**30,
-                             ram_budget_bytes/2**30, pressure['available_bytes']/2**30,
-                             pressure['emergency_floor_bytes']/2**30)) + detail)
+                        phys = pressure.get('physical_available_bytes')
+                        if phys is not None and phys > 1024 * 1024 * 1024 and pressure['enforced_reasons'] == ['system_or_commit_pressure']:
+                            if 'commit_pressure_warning' not in telemetry:
+                                telemetry['commit_pressure_warning'] = dict(pressure)
+                                print(json.dumps(dict(event='commit_pressure_warning', **pressure)), flush=True)
+                        else:
+                            detail = ''
+                            if pressure.get('commit_available_bytes') is not None:
+                                if pressure.get('physical_available_bytes') is not None:
+                                    detail = ' Physical RAM available %.2f GiB;' % (pressure['physical_available_bytes']/2**30)
+                                detail += ' Windows commit headroom %.3f GiB.' % (pressure['commit_available_bytes']/2**30)
+                                if pressure['commit_available_bytes'] <= pressure['emergency_floor_bytes']:
+                                    detail += ' Windows commit headroom exhausted; this is separate from physical RAM usage.'
+                            raise MemoryError(('RAM guard: %s. Working RAM %.2f GiB / budget %.2f GiB; '
+                                'available physical/commit headroom %.2f GiB / emergency floor %.3f GiB.' %
+                                (', '.join(pressure['enforced_reasons']), pressure['working_bytes']/2**30,
+                                 ram_budget_bytes/2**30, pressure['available_bytes']/2**30,
+                                 pressure['emergency_floor_bytes']/2**30)) + detail)
                 try:
                     process.wait(timeout=.5)
                 except subprocess.TimeoutExpired:
@@ -387,12 +393,13 @@ def _run(args):
                                summary as continuation_summary, validate_snapshot, persist_snapshot, restore_snapshot,
                                audio_context, MISSING as CONTINUATION_MISSING)
     from .continuation_tail import pending as encoded_continuation, freeze as freeze_tail
-    continuation_directory = continuation_first = None
+    continuation_directory = continuation_first = continuation_sampling_plan = None
 
     def freeze_continuation(value):
         from .paths import base_path
         return freeze_tail(value, canvas, continuation_first, continuation_directory,
-                           profile['engine'].get('base') or base_path())
+                           profile['engine'].get('base') or base_path(),
+                           sampling_plan=continuation_sampling_plan)
 
     def usable_continuation(value, *check):
         """The stored context when it fits this run, otherwise the previous video's own ending."""
@@ -440,6 +447,12 @@ def _run(args):
     from .preview import validate_flags, source as preview_source
     validate_flags(preview, getattr(args, 'refine_from', None), two_pass, requested_steps)
     refine_source = preview_source(args.refine_from) if getattr(args, 'refine_from', None) else None
+    prior_request = None
+    if refine_source:
+        try:
+            prior_request = json.loads(Path(refine_source['request']).read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            prior_request = None
     if requested_steps is not None:
         validate_steps(requested_steps, refine_steps, two_pass)
         if requested_steps != 8:
@@ -464,11 +477,26 @@ def _run(args):
         validate_route(task=getattr(args, 'task', None) or ('ref2va' if anchored else 't2va'),
                        anchor=anchored, two_pass=two_pass,
                        preview=preview, refine_from=getattr(args, 'refine_from', None), media=media)
+        prior_cont = prior_request.get('continuation') if isinstance(prior_request, dict) else None
         # Reject absent/mismatched context before text encoding or model loading.
-        if getattr(args, 'continuation_snapshot', None):
+        if refine_source:
+            enc_path = Path(refine_source['input']).parent / 'continuation-encoded.safetensors'
+            if enc_path.is_file():
+                from .decode_resume import _digest
+                try:
+                    continuation = restore_snapshot(enc_path, _digest(enc_path), canvas)
+                except ValueError:
+                    continuation = None
+        if continuation is None and getattr(args, 'continuation_snapshot', None):
             continuation = restore_snapshot(args.continuation_snapshot,
                 getattr(args, 'continuation_snapshot_sha256', None), canvas)
-        else:
+        elif (continuation is None and isinstance(prior_cont, dict) and prior_cont.get('snapshot')
+              and prior_cont.get('snapshot_sha256') and Path(prior_cont['snapshot']).is_file()):
+            try:
+                continuation = restore_snapshot(prior_cont['snapshot'], prior_cont['snapshot_sha256'], canvas)
+            except ValueError:
+                continuation = None
+        if continuation is None:
             try:
                 continuation = prepare_continuation(continue_from, canvas)
             except ValueError as error:
@@ -477,10 +505,26 @@ def _run(args):
                 # Nothing was stored for this file: its own ending is encoded when the run starts.
                 continuation = encoded_continuation(continue_from, canvas)
         continuation = dict(continuation, audio_context=audio_context(), source_video=str(continue_from))
+        if refine_source and isinstance(prior_cont, dict):
+            # Reuse the preview's already-encoded anchor/sound references so conditioning.pt
+            # and refine_provenance match byte for byte without rewriting temporary files.
+            if prior_cont.get('anchor') and not anchored:
+                media = dict(media, version=1, references=[*media.get('references', []), dict(prior_cont['anchor'])])
+                anchored = True
+                if first_frame is not None:
+                    first_frame['used'] = True
+            if prior_cont.get('sound') and not any(row.get('kind') == 'audio' for row in media.get('references', [])):
+                media = dict(media, version=1, references=[*media.get('references', []), dict(prior_cont['sound'])])
+                continuation['sound'] = dict(prior_cont['sound'])
+                if voice_reference is not None and not voice_reference.get('used'):
+                    voice_reference['used'] = True
         if first_frame is not None and pictures:
             # The cast's pictures already hold the people; the film's first frame is not added to them.
             first_frame['reason'] = 'pictures'
-        elif first_frame is not None:
+        elif first_frame is not None and not first_frame.get('used') and refine_source:
+            prior_ff = (refine_source.get('report') or {}).get('first_frame_reference') or {}
+            first_frame['reason'] = prior_ff.get('reason') or 'source_predates'
+        elif first_frame is not None and not first_frame.get('used'):
             from .continuation import anchor_media, chain_first_frame_picture
             try:
                 # A context encoded from the file carries no first frame; whoever planned this run saw none either.
@@ -507,7 +551,7 @@ def _run(args):
             continuation['anchor'] = media['references'][0]
         if pictures:
             continuation['pictures'] = len(pictures)
-        if voice_reference is not None:
+        if voice_reference is not None and not voice_reference.get('used'):
             if first_frame is not None and not pictures:
                 voice_reference['reason'] = 'first_frame'
             elif continue_anchor is not None:
@@ -580,12 +624,15 @@ def _run(args):
     manifest = json.loads((args.cache / 'manifest.json').read_text(encoding='utf-8'))
     if continuation is not None:
         from .two_pass import plan as continuation_plan
-        validate_route(task=profile['engine'].get('task', 't2va'), anchor=anchored)
+        validate_route(task=profile['engine'].get('task', 't2va'), anchor=anchored,
+                       two_pass=two_pass, preview=preview, refine_from=getattr(args, 'refine_from', None),
+                       **(dict(sound=True, media=media) if continuation.get('sound') else {}))
         planned = continuation_plan(canvas, two_pass, base_steps=base_steps, refine_steps=refine_steps,
-                                    scale=upscale_factor(args))
+                                    staged=bool(preview or refine_source), scale=upscale_factor(args))
         if two_pass and not planned['enabled'] and base_steps != 8:
             raise ValueError(planned['reason'] + ' A continuation needs two-pass generation.')
         continuation_first = planned['first']
+        continuation_sampling_plan = planned
         continuation = usable_continuation(continuation, canvas, None if active_loras else manifest, planned)
     if manifest.get('precision') not in ('fp8', 'int8', 'bf16'):  # BF16: the unquantized reference
         raise ValueError('Select the prepared official FP8 or int8 cache')
@@ -665,10 +712,13 @@ def _run(args):
                 if args._lora_max_block_bytes or args._lora_root_bytes:
                     profile.setdefault('policy', {})['lora_max_block_bytes'] = args._lora_max_block_bytes
                     profile['policy']['lora_root_bytes'] = args._lora_root_bytes
-            if voice_reference is not None and voice_reference['reason'] is None:
+            if voice_reference is not None and voice_reference['reason'] is None and not voice_reference.get('used'):
                 # Model identity, first-pass size and LoRA admission may have switched this
                 # request to tail encoding. Decide only after those checks, before encoding media.
-                if 'tail' in continuation:
+                if refine_source:
+                    prior_vr = (refine_source.get('report') or {}).get('voice_reference') or {}
+                    voice_reference['reason'] = prior_vr.get('reason') or 'source_predates'
+                elif 'tail' in continuation:
                     voice_reference['reason'] = 'source_predates'
                 else:
                     from .continuation import chain_first_sound, unpack_first_sound
@@ -857,14 +907,20 @@ def _run(args):
                                           staged=bool(preview or refine_source), scale=upscale_factor(args))
             report['sampling_plan'] = sampling_plan
             if continuation is not None:
+                continuation_first = sampling_plan['first']
+                continuation_sampling_plan = sampling_plan
                 validate_route(task=profile['engine'].get('task', 't2va'), anchor=anchored,
-                               **(dict(sound=True, media=media) if voice_reference and voice_reference['used'] else {}))
+                               two_pass=two_pass, preview=preview, refine_from=getattr(args, 'refine_from', None),
+                               **(dict(sound=True, media=media) if (voice_reference and voice_reference['used']) or continuation.get('sound') else {}))
                 continuation = usable_continuation(continuation, canvas,
                     json.loads((args.cache / 'manifest.json').read_text(encoding='utf-8')), sampling_plan)
                 if 'tail' in continuation:
                     report['continuation']['context'] = 'encoded'
             if preview:
-                report['preview'] = dict(geometry=dict(sampling_plan['first'], fps=canvas['fps']))
+                from .two_pass import preview_crop_box
+                pbox = preview_crop_box(sampling_plan)
+                report['preview'] = dict(geometry=dict(sampling_plan['first'], fps=canvas['fps']),
+                                         **({'crop': pbox} if pbox else {}))
             if refine_source:
                 report['upscaled_preview'] = dict(output=refine_source['output'])
             if sampling_plan['enabled'] or sampling_plan['version'] == 2:
@@ -1026,9 +1082,9 @@ def _run(args):
                     request.pop('resume_refine', None)
                 request.pop('resume_first_pass', None)
                 if resume_decode is None and resume_refine is None and preview_pass is not None:
-                    from .decode_resume import refine_provenance, same_identity
+                    from .decode_resume import refine_provenance, same_first_pass_identity
                     receipt = json.loads(Path(preview_pass['metrics']).read_text(encoding='utf-8'))
-                    if same_identity(refine_provenance(request), receipt.get('refine_provenance')):
+                    if same_first_pass_identity(refine_provenance(request), receipt.get('refine_provenance')):
                         request['resume_first_pass'] = dict(preview_pass)
                         report['upscaled_preview']['first_pass_reused'] = True
                     else:

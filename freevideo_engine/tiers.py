@@ -29,7 +29,7 @@ STEP_CACHES = (None, 'easycache-av', 'fbcache')
 
 TIERS = {
     'light': dict(steps=8, two_pass=True, step_cache=None, upscale=2),
-    'medium': dict(steps=8, two_pass=True, step_cache=None, upscale=1.5),
+    'medium': dict(steps=8, two_pass=True, step_cache=None, upscale=1.2),
     'high': dict(steps=16, two_pass=False, step_cache='easycache-av', upscale=2),
     'max': dict(steps=20, two_pass=False, step_cache='easycache-av', upscale=2),
 }

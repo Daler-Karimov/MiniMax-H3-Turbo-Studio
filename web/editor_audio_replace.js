@@ -1,7 +1,7 @@
 // "Replace audio" is a command, never the side effect of a drop. Once it is chosen
 // (context menu or the Audio tab) the next media pick or drop on that piece replaces it.
 // Leaving the mode without a pick changes nothing and leaves no history.
-import * as model from './editor_model.js';
+import * as model from './editor_model.js?v=20261210-v72';
 const modes = new WeakMap();
 export function replaceMode(state) {
     if (!modes.has(state)) {

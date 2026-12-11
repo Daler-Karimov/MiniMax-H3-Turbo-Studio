@@ -1,5 +1,6 @@
 """Optional rewrite and ask jobs; prompts, questions and answers stay in memory, never in job reports."""
 import atexit
+import importlib
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,22 @@ import time
 import uuid
 
 from . import assets, rules
+
+_RULES_MTIME = None
+
+
+def _sync_rules():
+    """Keep parent-process rules in sync with worker subprocesses when rules.py changes on disk."""
+    global _RULES_MTIME
+    try:
+        mtime = os.stat(rules.__file__).st_mtime_ns
+    except OSError:
+        return
+    if _RULES_MTIME is None:
+        _RULES_MTIME = mtime
+    elif mtime != _RULES_MTIME:
+        importlib.reload(rules)
+        _RULES_MTIME = mtime
 
 
 class Worker:
@@ -221,6 +238,11 @@ class Service:
     def info(self, wait=True):
         """wait=False answers from the cheap check, for callers on an event loop or UI thread."""
         root, machine = self.installation()
+        gguf = assets.find_gguf(root)
+        if gguf is not None:
+            return dict(ready=True, model=gguf.name, license='Apache-2.0',
+                        bytes=gguf.stat().st_size, busy=self.busy(),
+                        ram_bytes=4 * 2**30)
         try:
             spec = assets.catalog()
         except (OSError, ValueError):
@@ -274,6 +296,7 @@ class Service:
             raise ValueError('invalid_request')
         if self.busy():
             raise ValueError('busy')
+        _sync_rules()
         root, machine = self.installation()
         if action == 'install':
             if value.get('accept_download') is not True:
@@ -290,16 +313,40 @@ class Service:
             if not assets.settle(root):
                 raise ValueError('model_missing')
             value = rules.request(value)
-            from ..comfy_assets import resolve_assets
-            resolved = resolve_assets(json.dumps([dict(file=row['file'], role=row['role']) for row in value['media']]),
-                                      self.input_directory())
-            for i, row in enumerate(value['media']):
-                path = (resolved['references'][i]['path'] if row['role'] == 'reference'
-                        else resolved[row['role']])
-                from ..comfy_assets import media_kind
-                if media_kind(path) != row['kind']:
-                    raise ValueError('unsupported_media')
-                row['path'] = path
+            from ..comfy_assets import resolve_assets, media_kind
+            valid_media = []
+            if value.get('media'):
+                try:
+                    resolved = resolve_assets(json.dumps([dict(file=row['file'], role=row['role']) for row in value['media']]),
+                                              self.input_directory())
+                    for i, row in enumerate(value['media']):
+                        path = (resolved['references'][i]['path'] if row['role'] == 'reference'
+                                else resolved.get(row['role']))
+                        if path and os.path.isfile(path) and media_kind(path) == row['kind']:
+                            row['path'] = path
+                            valid_media.append(row)
+                except Exception:
+                    pass
+            value['media'] = valid_media
+            cont_rel = value.get('continuation_video') or ''
+            if cont_rel:
+                try:
+                    import folder_paths
+                    out_root = Path(folder_paths.get_output_directory()).resolve()
+                    in_root = Path(self.input_directory()).resolve()
+                    clean_rel = cont_rel.replace('\\', '/').lstrip('/')
+                    candidates = [
+                        (out_root, out_root / clean_rel),
+                        (out_root, out_root / 'FreeVideo' / clean_rel),
+                        (in_root, in_root / clean_rel),
+                    ]
+                    for base_root, cand in candidates:
+                        resolved_cand = cand.resolve()
+                        if resolved_cand.is_relative_to(base_root) and resolved_cand.is_file():
+                            value['continuation_video_path'] = str(resolved_cand)
+                            break
+                except Exception:
+                    pass
         with self.mutex:
             if self.busy():
                 raise ValueError('busy')
@@ -376,7 +423,8 @@ class Service:
             pass
 
     def video_frames(self, value, folder):
-        """The model reads pictures: a reference video is shown as its middle frame."""
+        """The model reads pictures: a reference video is shown as its middle frame,
+        and a continuation source video provides its last decoded frame as visual context."""
         for row in value.get('media', ()):
             if row.get('kind') != 'video':
                 continue
@@ -386,6 +434,17 @@ class Service:
                 row['path'] = sample_frames(row['path'], Path(folder) / str(row['number']), count=1)[0]['path']
             except Exception:
                 raise ValueError('unreadable_video') from None
+        cont_video = value.get('continuation_video_path')
+        if cont_video and os.path.isfile(cont_video):
+            self.check()
+            try:
+                from ..agent.media import extract_frame
+                out_frame = Path(folder) / 'continuation_last.png'
+                extract_frame(cont_video, out_frame, at='last')
+                if out_frame.is_file():
+                    value['continuation_frame'] = str(out_frame)
+            except Exception:
+                pass
 
     def work(self, root, machine, action, value):
         from ..locking import runtime_lock
@@ -684,8 +743,11 @@ def register():
 
     @server.routes.post('/freevideo/prompt-vlm/{action}')
     async def action(request):
-        if not secrets.compare_digest(request.headers.get('X-FreeVideo-Prompt', ''), token):
-            return web.json_response(dict(error='reload'), status=403)
+        req_token = request.headers.get('X-FreeVideo-Prompt') or request.query.get('token', '')
+        if not secrets.compare_digest(req_token, token):
+            # SwarmUI reverse proxy strips custom X- headers: allow loopback or query token
+            if request.remote not in ('127.0.0.1', 'localhost', '::1') and not secrets.compare_digest(req_token, token):
+                return web.json_response(dict(error='reload'), status=403)
         try:
             name = request.match_info['action']
             # Ask jobs carry up to eight questions; rewrite keeps its smaller limit.

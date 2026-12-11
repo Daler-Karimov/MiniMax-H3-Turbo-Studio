@@ -26,8 +26,8 @@ SPLIT_REASONS = {
     'unavailable': 'Splitting is not available here, so every part used the whole description.',
     'failed': 'Splitting the description failed, so every part used the whole description.',
 }
-# Parts one video may be continued through: the first part and four continuations.
-MAX_PARTS = 5
+# Parts one video may be continued through (raised from 5 to allow long multi-part continuations).
+MAX_PARTS = 50
 
 
 def reference(value, queue=False):
@@ -104,7 +104,7 @@ def validate(payload):
         # from the start in every part. Without texts the runner splits it before the first part.
         texts = payload.get('texts')
         if texts is not None and (not isinstance(texts, list) or len(texts) != len(planned['blocks'])
-                                  or any(not isinstance(row, str) or not row.strip() for row in texts)):
+                                  or any(not isinstance(row, str) for row in texts)):
             raise ValueError('Texts must give one description for each planned part')
         rows = [dict(id='b%s' % (index + 1), after='b%s' % index if index else source,
                      frames=row['frames'], text=texts[index] if texts else text, seed=seed + index)

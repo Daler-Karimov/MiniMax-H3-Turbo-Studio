@@ -53,11 +53,12 @@
 .fv-library .fv-library-picking button{min-height:30px;padding:4px 10px;font-size:12px}
 .fv-library .fv-library-day{grid-column:1/-1;display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 4px 0;font-size:12px;font-weight:var(--fv-medium);color:var(--fv-ink);text-align:left}
 .fv-library .fv-library-day button{min-height:26px;padding:2px 8px;font-size:12px}
-.fv-library-check{position:absolute;right:6px;bottom:6px;display:none;place-items:center;width:20px;height:20px;border-radius:50%;border:1.5px solid #fff9;background:#0008;color:transparent;font-size:12px;line-height:1}
+.fv-library-check{position:absolute;right:8px;bottom:8px;display:none;align-items:center;justify-content:center;width:22px;height:22px;border-radius:50%;border:2px solid rgba(255,255,255,0.7);background:rgba(12,16,22,0.8);color:transparent;transition:all .15s ease;z-index:4;box-shadow:0 2px 4px rgba(0,0,0,0.5)}
 .fv-library[data-selecting=true] .fv-library-grid{user-select:none;-webkit-user-select:none}
-.fv-library[data-selecting=true] .fv-library-check{display:grid}
-.fv-library .fv-library-card.fv-picked .fv-library-check{background:var(--fv-accent);border-color:var(--fv-accent);color:var(--fv-bg)}
-.fv-library .fv-library-card.fv-picked{border-color:var(--fv-accent);background:var(--fv-selected)}
+.fv-library[data-selecting=true] .fv-library-check{display:flex}
+.fv-library .fv-library-card:hover .fv-library-check{border-color:#fff;background:rgba(12,16,22,0.95)}
+.fv-library .fv-library-card.fv-picked .fv-library-check{background:var(--fv-accent);border-color:var(--fv-accent);color:#fff!important}
+.fv-library .fv-library-card.fv-picked{border-color:var(--fv-accent);background:var(--fv-selected);box-shadow:0 0 0 2px color-mix(in srgb,var(--fv-accent) 45%,transparent)}
 .fv-library[data-selecting=true] .fv-library-card:not(.fv-picked)[aria-pressed=true]{border-color:transparent;background:transparent}
 .fv-library .fv-library-dock{position:sticky;bottom:-18px;z-index:3;margin:0 -18px -18px}.fv-library .fv-library-dock:not(:has(>:not([hidden]))){display:none}
 .fv-library .fv-library-selection{display:grid;gap:6px;margin:14px 0 0;padding:12px 14px;background:var(--fv-bg);border-top:1px solid var(--fv-border);text-align:left}

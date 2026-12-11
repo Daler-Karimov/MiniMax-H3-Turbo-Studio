@@ -1,8 +1,8 @@
 // Resolution presentation; source dimensions remain authoritative for preview.
-import * as model from './editor_model.js';
+import * as model from './editor_model.js?v=20261210-v72';
 import {frameShapes, frameSize} from './frame_sizes.js';
 import {plan} from './editor_geometry.js';
-import {pictureSession} from './editor_picture_session.js';
+import {pictureSession} from './editor_picture_session.js?v=20261210-v72';
 const key = source => source && `${source.kind}:${source.id}`;
 const info = (sources, source) => typeof sources === 'function' ? sources(key(source)) : sources.get?.(key(source)) || sources[key(source)];
 export const validPictureSize = size => Number.isSafeInteger(size?.width) && Number.isSafeInteger(size?.height) && size.width >= 2 && size.height >= 2;
@@ -22,7 +22,8 @@ export function changePictureFit(state, clip, fit, t) {
     if (clip && (clip.fit || 'cover') !== fit)
         state.apply(t('Frame size', '画面大小'), record => model.setPictureFit(record, clip.id, fit));
 }
-export const croppedParts = (record, sources) => record.tracks[0].clips.filter(clip => clip.fit !== 'contain' && clipHasDifferentShape(clip, record, sources));
+const videoClips = record => record.tracks.filter(track => track.kind === 'video').flatMap(track => track.clips);
+export const croppedParts = (record, sources) => videoClips(record).filter(clip => clip.fit !== 'contain' && clipHasDifferentShape(clip, record, sources));
 const create = (tag, cls, text) => {
     const e = document.createElement(tag); e.className = cls;
     if (text != null) e.textContent = text; return e;
@@ -43,47 +44,71 @@ export function updatePictureBadge(node, clip, record, size, t) {
         badge.querySelector('path').setAttribute('d', clip.fit === 'contain' ? 'M2 2h12v12H2zM2 5h12M2 11h12' : 'M5 1v10h10M1 5h10v10M7 7h2v2H7z');
     }
 }
-export function createPictureGuide(host, frame, {state, t}) {
+export function createPictureGuide(host, frame, {state, t, viewModeState = null}) {
     host.append(frame);
     const shade = create('div', 'fv-ed-crop-shade'); shade.setAttribute('aria-hidden', 'true');
     const bands = ['top', 'bottom', 'left', 'right'].map(side => create('div', `fv-ed-crop-${side}`)); shade.append(...bands);
-    const tools = create('div', 'fv-ed-picture-tools'); tools.setAttribute('role', 'group'); tools.setAttribute('aria-label', t('Export frame', '导出画面'));
+    const tools = create('div', 'fv-ed-picture-tools'); tools.setAttribute('role', 'group'); tools.setAttribute('aria-label', t('View mode', 'Режим просмотра'));
     let current = null, view = null;
     const session = pictureSession(state, t);
-    const fill = button(t('Fill', '铺满'), () => changePictureFit(state, current, 'cover', t), 'fv-ed-picture-fill');
-    const fit = button(t('Fit', '完整显示'), () => changePictureFit(state, current, 'contain', t), 'fv-ed-picture-fit');
-    tools.append(fill, fit); frame.append(shade); host.append(tools);
+
+    // Mode Switcher: Main vs Preview
+    let currentMode = 'main';
+    const mainBtn = button('Main', () => setMode('main'), 'fv-ed-mode-main');
+    mainBtn.title = t('Main view (timeline editor)', 'Главное окно (таймлайн)');
+    const previewBtn = button('Preview', () => setMode('preview'), 'fv-ed-mode-preview');
+    previewBtn.title = t('Generation preview', 'Окно предпросмотра и генерации');
+
+    mainBtn.setAttribute('aria-pressed', 'true');
+    previewBtn.setAttribute('aria-pressed', 'false');
+    tools.append(mainBtn, previewBtn); frame.append(shade); host.append(tools);
+
+    function setMode(nextMode) {
+        currentMode = nextMode;
+        mainBtn.setAttribute('aria-pressed', String(nextMode === 'main'));
+        previewBtn.setAttribute('aria-pressed', String(nextMode === 'preview'));
+        host.dataset.viewMode = nextMode;
+        const shell = host.closest('.fv-editor');
+        if (shell) shell.dataset.viewMode = nextMode;
+        if (typeof viewModeState?.onModeChange === 'function') {
+            viewModeState.onModeChange(nextMode);
+        }
+    }
+
+    if (viewModeState) {
+        viewModeState.setMode = setMode;
+        viewModeState.setGenerating = (active, percentText) => {
+            previewBtn.classList.toggle('fv-generating', !!active);
+            if (active && percentText) {
+                previewBtn.textContent = `Preview (${percentText})`;
+                previewBtn.title = `${t('Generation preview', 'Окно предпросмотра и генерации')} - ${percentText}`;
+            } else {
+                previewBtn.textContent = 'Preview';
+                previewBtn.title = t('Generation preview', 'Окно предпросмотра и генерации');
+            }
+        };
+    }
+
     function updateTools() {
-        if (!view) { tools.hidden = true; return; }
-        const {size, record, clip, preview} = view;
-        const adjusted = session.clip(clip);
-        // Keep the cropped/rotated shape and live crop visibility rules after
-        // moving the switch out of the picture, which no longer owns its tools.
-        const rotated = clip?.source && validPictureSize(size) ? plan(adjusted, size.width, size.height, record.width, record.height).rotated : size;
-        tools.hidden = !!preview || !clip?.source || session.draft?.mode === 'crop'
-            || !differentPictureShape({width: Math.round(rotated.width), height: Math.round(rotated.height)}, record);
+        tools.hidden = false; // Always keep the Main/Preview mode switcher visible
     }
     const unsubscribe = session.subscribe(updateTools);
     updateTools();
-    return {update({size, record, clip, preview, playing}) {
-        // The picture renderer owns the final dimensions. Do not overwrite them
-        // with the source size on each transport tick and force layout again.
+    return {setMode, getMode: () => currentMode, update({size, record, clip, preview, playing}) {
         if (view && view.record === record && view.clip === clip && view.preview === preview && view.playing === playing
             && view.size.width === size.width && view.size.height === size.height) return;
         current = clip; view = {size, record, clip, preview, playing};
         const show = !preview && !!clip?.source && differentPictureShape(size, record);
         const ratio = size.width / size.height, target = record.width / record.height;
         frame.style.setProperty('--fv-ed-width', String(size.width)); frame.style.setProperty('--fv-ed-height', String(size.height));
-        // Narrow windows size the preview row by the project's shape, so the timeline does not move as the playhead crosses parts of other shapes.
         const host = frame.closest('.fv-ed-preview');
         if (host) { host.style.setProperty('--fv-ed-project-width', String(record.width)); host.style.setProperty('--fv-ed-project-height', String(record.height)); }
         frame.dataset.playing = String(!!playing);
         updateTools(); shade.hidden = !show || clip?.fit === 'contain';
-        fill.setAttribute('aria-pressed', String(clip?.fit !== 'contain')); fit.setAttribute('aria-pressed', String(clip?.fit === 'contain'));
         const x = (1 - Math.min(1, target / ratio)) * 50, y = (1 - Math.min(1, ratio / target)) * 50;
         bands[0].style.height = bands[1].style.height = `${y}%`;
         bands[2].style.width = bands[3].style.width = `${x}%`;
-    }, dispose() { unsubscribe(); tools.remove(); frame.remove(); }};
+    }, dispose() { unsubscribe(); if (viewModeState) viewModeState.setMode = null; tools.remove(); frame.remove(); }};
 }
 const evenSize = size => validPictureSize(size) && size.width <= 8193 && size.height <= 8193
     ? {width: Math.floor(size.width / 2) * 2, height: Math.floor(size.height / 2) * 2} : null;
@@ -100,7 +125,7 @@ export function creationPictureSizes(record, capabilities, t) {
 export function createPictureTools({state, sources, t, capabilities, error}) {
     const selected = () => {
         const ids = state.selection?.kind === 'clip' ? state.selection.ids : [];
-        const clips = state.record.tracks[0].clips.filter(c => ids.includes(c.id));
+        const clips = videoClips(state.record).filter(c => ids.includes(c.id));
         // Audio-only selection and selection of more than one logical part are disabled.
         return clips.length === 1 && ids.every(id => id === clips[0].id || id === clips[0].link) ? clips[0] : null;
     };
@@ -109,7 +134,7 @@ export function createPictureTools({state, sources, t, capabilities, error}) {
         if (!menuPanel) return;
         menuToggle.textContent = t('Frame size', '画面大小');
         menuPanel.replaceChildren();
-        const firstClip = state.record.tracks[0].clips.find(c => c.source);
+        const firstClip = videoClips(state.record).find(c => c.source);
         const first = evenSize(clipPictureSize(firstClip, sources)), current = evenSize(clipPictureSize(selected(), sources));
         const shapes = creationPictureSizes(state.record, capabilities(), t);
         const matches = size => size && size.width === state.record.width && size.height === state.record.height;

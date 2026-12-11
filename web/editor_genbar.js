@@ -1,3 +1,4 @@
+import * as model from './editor_model.js?v=20261210-v72';
 // The editor owns its generation controls; progress can use the optional component.
 import {createFirstFrameSwitch} from './editor_first_frame.js';
 import {createEditorReferences} from './editor_references.js';
@@ -49,7 +50,9 @@ export function createEditorGenbar(host, {state, t, actions, text = ''}) {
     const generate = el('button', 'fv-ed-generate'), cancel = el('button', null, t('Cancel', '取消')), resume = el('button', null, t('Continue', '继续'));
     input.dataset.fvGuide = 'editor-describe'; generate.dataset.fvGuide = 'editor-generate';
     for (const button of [generate, cancel, resume]) button.type = 'button';
-    host.append(hint, note, description, generate, cancel, resume);
+    const mainBar = el('div', 'fv-ed-genbar-main');
+    mainBar.append(hint, note, description, generate, cancel, resume);
+    host.append(mainBar);
     // What this part will download first, above the bar like the studio's line above Generate.
     const assets = actions.assets ? createRequestAssets({t, api: actions.assets.api, request: () => actions.assets.query()}) : null;
     if (assets) host.prepend(assets.element);
@@ -126,9 +129,13 @@ export function createEditorGenbar(host, {state, t, actions, text = ''}) {
         // The description and Generate stay where they are while a part is made, greyed, so nothing around them moves.
         input.hidden = generate.hidden = false;
         // A choice that will move to an empty spot can still be described first.
+        const activeSlots = actions.getActiveSlots?.();
+        const hasSlots = Boolean(activeSlots?.first || activeSlots?.last);
+        const { leftClip, rightClip } = actions.findSurroundingClips ? actions.findSurroundingClips() : {};
+        const isBridge = Boolean(actions.isTransitionBridge?.() || (activeSlots?.first && activeSlots?.last) || (leftClip && rightClip));
         const writable = selected || !previewSelection && !!selection && !!actions.selectionMovable?.();
         input.disabled = !writable || busy;
-        input.placeholder = writable ? t('Describe this part', '描述这一段')
+        input.placeholder = writable ? (isBridge ? 'Опишите переход между видео (необязательно)…' : (hasSlots || leftClip || rightClip) ? 'Опишите эту сцену (необязательно)…' : 'Опишите эту сцену…')
             : '';
         input.setAttribute('aria-label', t('Description', '描述'));
         generate.classList.toggle('fv-primary', selected && !busy);
@@ -160,7 +167,8 @@ export function createEditorGenbar(host, {state, t, actions, text = ''}) {
         }
         firstFrame.update(busy);
         references?.update(busy, busy ? undefined : actions.references.visible() || false);
-        generate.textContent = t('Generate', '生成');
+        const btnBaseText = isBridge ? 'Заполнить' : 'Сгенерировать';
+        generate.textContent = btnBaseText;
         // Never disabled for a reason the press itself can explain or fix.
         generate.disabled = busy || !!previewSelection;
         resizeDescription();
@@ -169,13 +177,14 @@ export function createEditorGenbar(host, {state, t, actions, text = ''}) {
         if (assets) { if (selected && !busy) assets.refresh(); else assets.element.hidden = true; }
         if (selected && !busy) {
             const key = JSON.stringify(selection);
-            if (estimateCache?.key === key) generate.textContent += estimateCache.label;
+            if (estimateCache?.key === key) generate.textContent = btnBaseText + estimateCache.label;
             const seconds = await actions.estimate(selection);
             if (disposed || current !== serial) return;
             const label = seconds == null ? '' : ' · ' + timeEstimate(seconds, t);
             estimateCache = {key, label};
-            generate.textContent = t('Generate', '生成') + label;
+            generate.textContent = btnBaseText + label;
         }
+        await actions.syncSlots?.();
     }
     function resizeDescription() {
         // 18 px lines + 16 px padding + 2 px border: one line is still 36 px, five lines 108 px.
@@ -192,7 +201,18 @@ export function createEditorGenbar(host, {state, t, actions, text = ''}) {
         width = next; resizeDescription();
     }) : null;
     resize?.observe(description);
-    input.oninput = () => { state.setRangeText(input.value); render(); };
+    input.oninput = () => {
+        state.setRangeText(input.value);
+        actions.setNotesText?.(input.value);
+        if (state.selection?.kind === 'clip' && state.selection.ids?.length) {
+            try {
+                state.apply('', record => model.describe(record, state.selection.ids, input.value));
+            } catch (e) {
+                // Ignore transient errors
+            }
+        }
+        render();
+    };
     input.onkeydown = event => {
         // The former text input did not submit or insert a line on Enter.
         if (event.key === 'Enter' && !event.shiftKey && !event.isComposing && event.keyCode !== 229) event.preventDefault();
@@ -231,12 +251,13 @@ export function createEditorGenbar(host, {state, t, actions, text = ''}) {
         if (event.type === 'selection' && state.selection?.kind === 'clip') {
             const selected = state.record.tracks.flatMap(track => track.clips).find(clip => state.selection.ids.includes(clip.id) && clip.pending);
             // A part with no description of its own keeps what is typed, as a new range does.
-            if (selected?.text) input.value = selected.text;
+            if (selected) input.value = selected.text || '';
         }
         if (event.type === 'selection' || event.type === 'record') render();
     });
     render();
     return {element: host, say, downloadFailure, getText() { expand.commit(); return input.value; }, update(value) { status = value; render(); }, preview(selection) { previewSelection = selection; render(); }, setText(value) { input.value = value || ''; state.setRangeText(input.value); render(); },
+        render,
         dispose() { disposed = true; ++serial; clearTimeout(noteTimer); clearTimeout(refNoticeTimer); unsubscribe(); resize?.disconnect(); expand.dispose(); references?.dispose(); assets?.dispose(); }};
 }
 

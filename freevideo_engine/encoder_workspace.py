@@ -27,15 +27,15 @@ GiB, MiB = 2**30, 2**20
 LOW_MEMORY_CHUNK = 2048
 # From here the block-wise forward runs even when the whole sequence fits: the same
 # math without the dense causal mask, 15.7k tokens in 7.2 s instead of 9.9 s in BF16.
-WHOLE_BLOCK_TOKENS = 4096
+WHOLE_BLOCK_TOKENS = 1024
 # Upper bounds of the measured working memory (allocator peak above the loaded
 # weights) of the 32B H3 encoder running in BF16, partially loaded as on a 16 GB
 # card, for text from 480 to 2880 tokens, one to eight reference images up to
 # 1920x1080 and reference videos up to two 15 s clips (34k tokens). Per sequence
 # token and per patch of the largest image or video block, which the vision
-# tower runs alone. Measured peaks: whole 0.49-15.17 GiB, blocks 0.76-8.11 GiB.
-FORMULA = {'whole': (1.5 * GiB, 0.45 * MiB, 0.30 * MiB),
-           'blocks': (1.5 * GiB, 0.20 * MiB, 0.30 * MiB)}
+# tower runs alone. Sized with realistic headroom for 27 ViT layers + deepstack (1.1-1.2 MiB/patch).
+FORMULA = {'whole': (1.5 * GiB, 0.45 * MiB, 1.10 * MiB),
+           'blocks': (1.5 * GiB, 0.20 * MiB, 1.00 * MiB)}
 HEADROOM, MARGIN = 1.1, 256 * MiB
 SPILL_MARGIN = 256 * MiB
 HISTORY_NAME = 'encoder-workspace.json'
@@ -127,12 +127,13 @@ class Workspace:
         overflow stops reserving extra memory after a few encodes.
         """
         rows = self.data['machines'].get(self.machine, {}).get(mode, [])[-RECENT:]
-        return max([1.] + [row[2] for row in rows if isinstance(row, list) and len(row) > 2
-                           and isinstance(row[2], (int, float)) and math.isfinite(row[2])])
+        valid = [min(2.0, float(row[2])) for row in rows if isinstance(row, list) and len(row) > 2
+                 and isinstance(row[2], (int, float)) and math.isfinite(row[2]) and row[2] > 0]
+        return max([1.] + valid)
 
     def need(self, mode, size):
         fixed = FORMULA[mode][0]
-        variable = (formula(mode, size) - fixed) * min(4., self.scale(mode))
+        variable = (formula(mode, size) - fixed) * min(2., self.scale(mode))
         return int((fixed + variable) * HEADROOM + MARGIN)
 
     def learn(self, mode, size, used, spilled=False):
@@ -140,9 +141,15 @@ class Workspace:
             return
         fixed = FORMULA[mode][0]
         variable = formula(mode, size) - fixed
-        ratio = (used - fixed) / variable if variable > 0 else 1.
+        # PyTorch allocator granularity causes tiny text prompts with small variable
+        # memory to report false ratios (10x-40x). Only learn ratio when variable >= 256 MiB.
+        if variable >= 256 * MiB:
+            ratio = (used - fixed) / variable
+        else:
+            ratio = 1.0
+        ratio = min(2.0, max(0.0, ratio))
         rows = self.data['machines'].setdefault(self.machine, {}).setdefault(mode, [])
-        rows.append([int(size['sequence']), int(used), round(max(0., ratio), 4), bool(spilled), round(time.time())])
+        rows.append([int(size['sequence']), int(used), round(float(ratio), 4), bool(spilled), round(time.time())])
         del rows[:-KEEP]
         if self.history is not None:
             try:
@@ -161,7 +168,15 @@ def dedicated_room(torch, reader=None, budget=None, detail=None):
     `budget` is what this process may hold in total under FreeVideo's plan.
     `detail`, when given, receives each reading and which bound decided.
     """
-    free = torch.cuda.mem_get_info()[0]
+    try:
+        free = torch.cuda.mem_get_info()[0]
+    except Exception:
+        try:
+            from .encoder_memory import clear_cuda_errors
+            clear_cuda_errors()
+            free = torch.cuda.mem_get_info()[0]
+        except Exception:
+            free = 0
     bound = 'cuda_free'
     if detail is not None:
         detail['cuda_free_bytes'] = int(free)
@@ -204,7 +219,13 @@ def make_room(patcher, torch, need, reader=None, budget=None):
     result = dict(need_bytes=int(need), room_before_bytes=before, loaded_before_bytes=int(patcher.loaded_size()),
                   readings=readings)
     if before < need:
-        unloaded = patcher.partially_unload(patcher.offload_device, need - before)
+        try:
+            unloaded = patcher.partially_unload(patcher.offload_device, need - before)
+        except Exception:
+            if hasattr(torch.cuda, 'is_available') and torch.cuda.is_available():
+                from .encoder_memory import clear_cuda_errors
+                clear_cuda_errors()
+            unloaded = 0
         after = {}
         result.update(unloaded_bytes=int(unloaded or 0), room_after_bytes=dedicated_room(torch, reader, budget, after),
                       loaded_after_bytes=int(patcher.loaded_size()), readings_after=after)
@@ -219,7 +240,16 @@ def plan(workspace, size, capacity, attempt=0, failed=None):
     forwards ask for half again as much room.
     """
     whole, blocks = workspace.need('whole', size), workspace.need('blocks', size)
-    mode = 'whole' if failed is None and whole <= capacity else 'blocks'
+    # Ensure 'whole' mode does not starve the model weights of VRAM.
+    # On GPUs with >= 12 GiB, keep at least 6 GiB free for the 32B NVFP4 weights.
+    min_model_room = min(6 * GiB, int(capacity * 0.4))
+    has_vision = size.get('largest_patches', 0) > 0 or size.get('vision_tokens', 0) > 0
+    fits_whole = failed is None and whole <= capacity and (capacity - whole >= min_model_room or whole <= blocks)
+    # For vision inputs (image/video references), if remaining room for weights is less than 7 GiB,
+    # prefer blocks mode which uses significantly less activation memory and runs without OOM risk.
+    if has_vision and fits_whole and (capacity - whole < 7 * GiB):
+        fits_whole = False
+    mode = 'whole' if fits_whole else 'blocks'
     need = whole if mode == 'whole' else blocks
     if failed == 'blocks':
         need = int(need * 1.5 ** attempt)

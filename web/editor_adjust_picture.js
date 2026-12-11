@@ -1,12 +1,15 @@
-import {row, slider, number, button, disabledReason} from './editor_adjust.js';
-import {PICTURE_DEFAULTS, pictureFields} from './editor_picture_fields.js';
-import {pictureSession} from './editor_picture_session.js';
+import {row, slider, number, button, disabledReason} from './editor_adjust.js?v=20261210-v72';
+import {PICTURE_DEFAULTS, pictureFields} from './editor_picture_fields.js?v=20261210-v72';
+import {pictureSession} from './editor_picture_session.js?v=20261210-v72';
+import {createEditorGenCard} from './editor_generation_card.js?v=20261210-v72';
+const GEOMETRY_DEFAULTS = Object.freeze({crop_left: 0, crop_top: 0, crop_right: 0, crop_bottom: 0,
+    flip_h: false, flip_v: false, rotate: 0, scale: 1, offset_x: 0, offset_y: 0});
 export const scaleFromSlider = value => Math.abs(value) < .025 ? 1 : 10 ** value;
 export const quarterTurn = (angle, delta) => ((angle + delta + 540) % 360) - 180;
-export function createAdjustPicture({state, sources, t, player, notes = null}) {
+export function createAdjustPicture({state, sources, t, player, notes = null, slots = null}) {
     const session = pictureSession(state, t), widgets = [], numbers = {};
     let visibilityObserver, inputError, invalidClip;
-    let context, container, clip, scale, reset, crop, cropActions, flips, scaleDrag = null;
+    let context, container, clip, scale, reset, crop, cropActions, flips, scaleDrag = null, genCard = null;
     const keep = node => { if (node.tagName === 'BUTTON') node.setAttribute('aria-label', node.textContent); widgets.push(node); return node; };
     const change = fields => { if (clip && !container.disabled) session.change(clip.id, fields); };
     const numeric = (key, label, min, max, factor = 1, suffix = '') => {
@@ -50,6 +53,8 @@ export function createAdjustPicture({state, sources, t, player, notes = null}) {
     function update(ctx = context) {
         if (!ctx || !container) return; context = ctx;
         notes?.update(ctx);
+        slots?.sync();
+        genCard?.update();
         clip = ctx.clips.find(c => c.track.kind === 'video' && c.source);
         const seen = new Set(); let count = 0;
         for (const item of ctx.clips) { if (!seen.has(item.id)) count++; seen.add(item.id); if (item.link) seen.add(item.link); }
@@ -64,7 +69,7 @@ export function createAdjustPicture({state, sources, t, player, notes = null}) {
         scale.input.setAttribute('aria-valuetext', `${Math.round(current.scale * 100)}%`);
         flips.forEach(([key, control]) => control.setAttribute('aria-pressed', String(current[key])));
         cropActions.hidden = session.draft?.mode !== 'crop'; crop.setAttribute('aria-pressed', String(!cropActions.hidden));
-        reset.hidden = !clip || !Object.keys(pictureFields({...current, fit: 'cover'})).length;
+        reset.hidden = !clip || !Object.keys(pictureFields({...current, fit: 'cover'})).some(k => !k.startsWith('color_'));
     }
     const dragScale = event => {
         if (!scaleDrag || event.pointerId !== scaleDrag.pointer) return;
@@ -80,8 +85,9 @@ export function createAdjustPicture({state, sources, t, player, notes = null}) {
     return {
         render(host, ctx) {
             container = host; context = ctx; host.classList.add('fv-ed-adjust-picture');
-            // The description stays editable on blocks the picture controls cannot change yet (drafts).
-            if (notes) host.parentNode.insertBefore(notes.element, host);
+            // Description is edited via the main bottom bar, remove notes from this panel per user request
+            if (notes?.element?.parentNode) notes.element.remove();
+            // Generation settings live exclusively in the unified left studio sidebar
             // Observe the shell's existing visibility contract without changing its
             // lifecycle API (the shell is owned by the adjustment-panel task).
             const pane = host.closest('[role=tabpanel]'), panel = host.closest('.fv-ed-adjust-host');
@@ -111,7 +117,7 @@ export function createAdjustPicture({state, sources, t, player, notes = null}) {
             crop = keep(button(t('Crop', '裁剪'), {onClick: () => { if (clip) { player?.pause(); session.begin(clip.id, 'crop'); } }})); crop.classList.add('fv-ed-picture-crop');
             cropActions = row('', keep(button(t('Done', '完成'), {onClick: () => session.commit()})), keep(button(t('Cancel', '取消'), {onClick: () => session.cancel()})));
             cropActions.classList.add('fv-ed-picture-crop-actions');
-            reset = keep(button(t('Reset', '恢复原样'), {onClick: () => change({...PICTURE_DEFAULTS, fit: clip?.fit || 'cover'})})); reset.classList.add('fv-ed-picture-reset');
+            reset = keep(button(t('Reset', '恢复原样'), {onClick: () => change({...GEOMETRY_DEFAULTS, fit: clip?.fit || 'cover'})})); reset.classList.add('fv-ed-picture-reset');
             inputError = document.createElement('p'); inputError.className = 'fv-ed-picture-input-error'; inputError.setAttribute('role', 'status'); inputError.hidden = true;
             host.append(row(t('Scale', '缩放'), scale, scaleNumber), position,
                 row(t('Rotation', '旋转'), numeric('rotate', t('Rotation', '旋转'), -180, 180, 1, ' °')), turns,

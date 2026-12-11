@@ -1,18 +1,18 @@
-import * as model from './editor_model.js';
-import {row, slider, number, disabledReason} from './editor_adjust.js';
-import * as sound from './editor_audio_model.js';
-import * as rules from './editor_audio_rules.js';
-import {replaceMode, attachReplacePicker} from './editor_audio_replace.js';
+import * as model from './editor_model.js?v=20261210-v72';
+import {row, slider, number, disabledReason} from './editor_adjust.js?v=20261210-v72';
+import * as sound from './editor_audio_model.js?v=20261210-v72';
+import * as rules from './editor_audio_rules.js?v=20261210-v72';
+import {replaceMode, attachReplacePicker} from './editor_audio_replace.js?v=20261210-v72';
 import {listenDialogKey} from './dialog_keys.js';
-import {registerMenuItem} from './editor_menu.js';
-import {clickSelection} from './editor_select.js';
+import {registerMenuItem} from './editor_menu.js?v=20261210-v72';
+import {clickSelection} from './editor_select.js?v=20261210-v72';
 import {noteAtPointer, startPointerNotes, seconds as secondsText} from './editor_audio_notes.js';
-import {sourceKey, mediaURL} from './editor_store.js';
+import {sourceKey, mediaURL} from './editor_store.js?v=20261210-v72';
 const el = (tag, cls, text) => { const node = document.createElement(tag); if (cls) node.className = cls; if (text != null) node.textContent = text; return node; };
 let styled = false;
 function styles() {
     if (styled) return; styled = true;
-    const link = el('link'); link.rel = 'stylesheet'; link.href = new URL('./editor_audio.css', import.meta.url).href; document.head.append(link);
+    const link = el('link'); link.rel = 'stylesheet'; link.href = new URL('./editor_audio.css?v=20261209-v48', import.meta.url).href; document.head.append(link);
 }
 const controllers = new WeakMap();
 function controller(state) {
@@ -209,7 +209,7 @@ export function createAudioPanel(host, {state, player, t = en => en, error = () 
     return {element: panel, refresh: render, dispose() { if (disposed) return; disposed = true; unsubscribe(); value.listeners.delete(refreshJunction); mode.listeners.delete(refreshJunction); player?.clearVolumePreview(); panel.remove();
         controls.forEach(control => control.dispose()); detach.onclick = replace.onclick = remove.onclick = null; }};
 }
-const paths = {muted: 'M2 6h3l4-3v10l-4-3H2zM12 5l3 6M15 5l-3 6', solo: 'M5 4h6M5 4v4h6v4H5', locked: 'M4 7h8v7H4zM5 7V4a3 3 0 0 1 6 0v3'};
+const paths = {muted: 'M2 6h3l4-3v10l-4-3H2zM12 5l3 6M15 5l-3 6', solo: 'M5 4h6M5 4v4h6v4H5', locked: 'M4 7h8v7H4zM5 7V4a3 3 0 0 1 6 0v3', remove: 'M4.5 4.5l7 7M11.5 4.5l-7 7'};
 export function attachAudioTracks(element, {state, t = en => en, actions = {}}) {
     styles(); const value = controller(state), audioActions = createAudioActions(state, {t, error: actions.editError}), mode = replaceMode(state);
     const notice = el('div', 'fv-ed-audio-notice'); notice.hidden = true; notice.setAttribute('role', 'status'); element.append(notice);
@@ -236,6 +236,21 @@ export function attachAudioTracks(element, {state, t = en => en, actions = {}}) 
                 const activate = () => { try { state.settle(record => sound.setTrackFlag(record, track.id, name, !active)); } catch (error) { actions.editError?.(error); } };
                 button.onclick = activate; button.onkeydown = event => { if ((event.key === ' ' || event.key === 'Enter') && !event.ctrlKey && !event.metaKey) { event.preventDefault(); activate(); } };
                 controls.append(button);
+            }
+            if ((track.kind === 'video' && track.id !== 'v1') || (track.kind === 'audio' && track.id !== 'a1')) {
+                const rm = el('button', 'fv-ed-audio-track-switch fv-ed-track-remove');
+                rm.type = 'button'; rm.dataset.flag = 'remove'; rm.dataset.track = track.id;
+                const label = track.kind === 'video'
+                    ? t(`Remove Video ${model.trackNumber(track.id)}`, `移除画面 ${model.trackNumber(track.id)}`)
+                    : t(`Remove Audio ${model.trackNumber(track.id)}`, `移除声音 ${model.trackNumber(track.id)}`);
+                rm.title = label; rm.setAttribute('aria-label', label);
+                rm.disabled = !!track.locked || track.clips.some(clip => ['queued', 'running'].includes(clip.pending));
+                const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg'), path = document.createElementNS(svg.namespaceURI, 'path');
+                svg.setAttribute('viewBox', '0 0 16 16'); svg.setAttribute('aria-hidden', 'true'); path.setAttribute('d', paths.remove); svg.append(path); rm.append(svg);
+                const activateRemove = () => { if (!rm.disabled) actions.removeTrack?.(track.id); };
+                rm.onclick = activateRemove;
+                rm.onkeydown = event => { if ((event.key === ' ' || event.key === 'Enter') && !event.ctrlKey && !event.metaKey) { event.preventDefault(); activateRemove(); } };
+                controls.append(rm);
             }
             for (const clip of track.clips) {
                 const node = [...row.querySelectorAll('.fv-ed-clip')].find(item => item.dataset.clip === clip.id);
@@ -277,7 +292,7 @@ export function attachAudioTracks(element, {state, t = en => en, actions = {}}) 
     }
     function pointer(event) {
         if (event.target.closest?.('.fv-ed-audio-track-controls,.fv-ed-audio-junction')) { event.stopPropagation(); return; }
-        if (event.target.closest?.('.fv-ed-ruler,.fv-ed-playhead-handle,.fv-ed-track-heads,.fv-ed-track-zoom')) return;
+        if (event.target.closest?.('.fv-ed-ruler,.fv-ed-playhead-handle,.fv-ed-playhead,.fv-ed-track-heads,.fv-ed-track-zoom')) return;
         const track = hit(event); if (!track) return;
         const bounds = element.querySelector('.fv-ed-track-content').getBoundingClientRect(), at = (event.clientX - bounds.left) * 24 / state.zoom;
         const clipId = event.target.closest?.('.fv-ed-clip')?.dataset.clip || track?.clips.find(clip => at >= clip.start && at < clip.start + clip.frames)?.id;

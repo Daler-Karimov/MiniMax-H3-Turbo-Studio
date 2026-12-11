@@ -38,7 +38,19 @@ FADE_SAMPLES = SAMPLE_RATE // 200  # 5 ms
 _PROJECT_ID = re.compile(r'e-[0-9a-f]{32}')
 _EXPORT_ID = re.compile(r'x-[0-9a-f]{32}')
 _IMPORT_ID = re.compile(r'[A-Za-z0-9_-]{1,80}')
+_VIDEO_TRACK = re.compile(r'v([1-9][0-9]*)')
+_AUDIO_TRACK = re.compile(r'a([1-9][0-9]*)')
+MAX_VIDEO_TRACKS = 5
+MAX_AUDIO_TRACKS = 5
 _RECORD_BYTES = 8 * 1024 * 1024
+
+
+def _is_video_track(track_id):
+    return isinstance(track_id, str) and bool(_VIDEO_TRACK.fullmatch(track_id))
+
+
+def _is_audio_track(track_id):
+    return isinstance(track_id, str) and bool(_AUDIO_TRACK.fullmatch(track_id))
 
 
 class ExportError(Exception):
@@ -111,12 +123,35 @@ def _layout(project):
         from .comfy_editor import validate
         project = validate(project)
         raw_tracks = [t for t in project['tracks'] if not is_text_track(t)]
-    if not isinstance(raw_tracks, list) or [t.get('id') for t in raw_tracks if isinstance(t, dict)] not in (
-            ['v1', 'a1'], ['v1', 'a1', 'a2']):
+    if not isinstance(raw_tracks, list) or not 2 <= len(raw_tracks) <= MAX_VIDEO_TRACKS + MAX_AUDIO_TRACKS:
         raise ExportError()
     tracks, seen = {}, set()
+    seen_audio, video_count, audio_count, prev_num = False, 0, 0, 0
     for raw in raw_tracks:
-        if raw.get('kind') != ('video' if raw['id'] == 'v1' else 'audio'):
+        if not isinstance(raw, dict) or not isinstance(raw.get('id'), str):
+            raise ExportError()
+        tid, kind = raw['id'], raw.get('kind')
+        if tid in tracks:
+            raise ExportError()
+        if kind == 'video':
+            match = _VIDEO_TRACK.fullmatch(tid)
+            num = int(match.group(1)) if match else 0
+            if seen_audio or not match or not 1 <= num <= MAX_VIDEO_TRACKS or (num <= prev_num if video_count else num != 1):
+                raise ExportError()
+            prev_num = num
+            video_count += 1
+        elif kind == 'audio':
+            match = _AUDIO_TRACK.fullmatch(tid)
+            num = int(match.group(1)) if match else 0
+            if not seen_audio:
+                if video_count < 1 or num != 1:
+                    raise ExportError()
+                seen_audio, prev_num = True, 0
+            if not match or not 1 <= num <= MAX_AUDIO_TRACKS or num <= prev_num:
+                raise ExportError()
+            prev_num = num
+            audio_count += 1
+        else:
             raise ExportError()
         try:
             track_fields(raw)
@@ -145,7 +180,7 @@ def _layout(project):
             if source is not None and (not isinstance(source, dict) or source.get('kind') not in (
                     'work', 'import', 'generated') or not isinstance(source.get('id'), str) or not source['id']):
                 raise ExportError()
-            if raw['id'] != 'v1':
+            if kind == 'audio':
                 volume = clip.get('volume', 1)
                 if type(volume) not in (int, float) or not math.isfinite(volume) or not 0 <= volume <= 2:
                     raise ExportError()
@@ -153,7 +188,9 @@ def _layout(project):
                 if splice is not None and (not isinstance(splice, dict) or any(
                         not _whole(splice.get(key)) for key in ('frames', 'audio_samples'))):
                     raise ExportError()
-        tracks[raw['id']] = clips
+        tracks[tid] = clips
+    if not 1 <= video_count <= MAX_VIDEO_TRACKS or not 1 <= audio_count <= MAX_AUDIO_TRACKS:
+        raise ExportError()
     # Picture and sound set the length; text after them is not exported.
     frames = max((c['start'] + c['frames'] for clips in tracks.values() for c in clips), default=0)
     if not frames:
@@ -199,6 +236,8 @@ class _VideoReader:
             self.previous = None
             self.following = self._next()
             self.cached_frame = self.cached_pixels = None
+            self.cached_raw_frame = self.cached_raw_rgb = None
+            self.cached_bg_frame = self.cached_bg_rgb = None
             if self.following is None:
                 raise ExportError('unreadable')
         except BaseException as error:
@@ -217,34 +256,64 @@ class _VideoReader:
         self.index += 1
         return stamp, frame
 
-    def pixels(self, number):
+    def _frame_at(self, number):
+        desired = Fraction(number, FPS)
+        while self.following is not None and frame_not_after(self.following[0], number):
+            self.previous, self.following = self.following, self._next()
+        chosen = self.previous
+        if chosen is None or (self.following is None and desired >= last_frame_end(chosen[0], chosen[1], self.rate)):
+            raise ExportError('unreadable')
+        return chosen[1]
+
+    def raw_pixels(self, number):
+        try:
+            frame = self._frame_at(number)
+            if frame is not self.cached_raw_frame:
+                picture = display_frame(frame)
+                self.cached_raw_rgb = picture.to_ndarray(format='rgb24')
+                self.cached_raw_frame = frame
+            return self.cached_raw_rgb
+        except (ExportError, ExportCancelled):
+            raise
+        except Exception:
+            raise ExportError('unreadable') from None
+
+    def pixels(self, number, background=None):
         import numpy as np
         try:
-            desired = Fraction(number, FPS)
-            while self.following is not None and frame_not_after(self.following[0], number):
-                self.previous, self.following = self.following, self._next()
-            chosen = self.previous
-            if chosen is None or (self.following is None and desired >= last_frame_end(chosen[0], chosen[1], self.rate)):
-                raise ExportError('unreadable')
-            frame = chosen[1]
+            frame = self._frame_at(number)
+            if background is not None:
+                from .editor_picture import apply_color_grade, has_color_grade, place
+                if frame is not self.cached_bg_frame:
+                    picture = display_frame(frame)
+                    rgb = picture.to_ndarray(format='rgb24')
+                    self.cached_bg_rgb = apply_color_grade(rgb, self.clip) if has_color_grade(self.clip) else rgb
+                    self.cached_bg_frame = frame
+                return place(self.cached_bg_rgb, self.clip, self.width, self.height, background=background)
             if frame is not self.cached_frame:
                 picture = display_frame(frame)
-                from .editor_picture import place, plan
+                from .editor_picture import apply_color_grade, has_color_grade, place, plan
+                graded = has_color_grade(self.clip)
                 # Anything but the default placement uses the shared routine: crop, flip,
                 # rotate, fit, scale, offset, and a blurred fill where the picture leaves room.
                 if not plan(self.clip, picture.width, picture.height, self.width, self.height)['legacy']:
-                    self.cached_pixels = place(picture.to_ndarray(format='rgb24'), self.clip, self.width, self.height)
+                    rgb = picture.to_ndarray(format='rgb24')
+                    if graded:
+                        rgb = apply_color_grade(rgb, self.clip)
+                    self.cached_pixels = place(rgb, self.clip, self.width, self.height)
                     self.cached_frame = frame
             if frame is not self.cached_frame:
+                from .editor_picture import apply_color_grade, has_color_grade
                 ratio = max(self.width / picture.width, self.height / picture.height)
                 w, h = max(1, round(picture.width * ratio)), max(1, round(picture.height * ratio))
                 image = picture.reformat(width=w, height=h, format='rgb24').to_ndarray()
                 if (w, h) == (self.width, self.height):
-                    self.cached_pixels = image
+                    out = image
                 else:
                     # Odd surplus is cropped more on right/bottom (legacy cover).
                     x, y = (w - self.width) // 2, (h - self.height) // 2
-                    self.cached_pixels = image[y:y + self.height, x:x + self.width]
+                    out = image[y:y + self.height, x:x + self.width]
+                self.cached_pixels = apply_color_grade(out, self.clip) if has_color_grade(self.clip) else out
                 self.cached_frame = frame
             return self.cached_pixels
         except (ExportError, ExportCancelled):
@@ -664,9 +733,11 @@ def _render_once(project, resolve, target, *, progress, cancelled, options, repa
         settings = editor_export_options.effective(options, width, height, total)
         width, height, total = settings.width, settings.height, settings.frames
         if settings.only == 'sound':
-            tracks = {key: clips for key, clips in tracks.items() if key != 'v1'}
+            tracks = {key: clips for key, clips in tracks.items() if _is_audio_track(key)}
         else:
             check_export_text(_without_subtitles(project, settings))
+        video_track_ids = [key for key in tracks if _is_video_track(key)]
+        audio_track_ids = [key for key in tracks if _is_audio_track(key)]
         _check(cancelled)
         _checked_target(target)
         _checked_target(temporary)
@@ -689,7 +760,7 @@ def _render_once(project, resolve, target, *, progress, cancelled, options, repa
                             resolved[key] = resolve(key)
                         except (FileNotFoundError, KeyError):
                             raise ExportError('source_missing') from None
-                    _media(resolved.__getitem__, clip, 'video' if kind == 'v1' else 'audio')
+                    _media(resolved.__getitem__, clip, 'video' if _is_video_track(kind) else 'audio')
         audio_tracks = {track['id']: track for track in project['tracks'] if track['kind'] == 'audio'}
         envelopes = {key: _CrossfadeReads(track, resolved.__getitem__, cancelled)
                      for key, track in audio_tracks.items()}
@@ -715,7 +786,7 @@ def _render_once(project, resolve, target, *, progress, cancelled, options, repa
 
             chains = {track: _seam_call(_audio_chains, clips, resolved.__getitem__, cancelled,
                                        joinable=joinable(track), save_lead=save_lead) if repair_seams else {}
-                      for track, clips in tracks.items() if track != 'v1'}
+                      for track, clips in tracks.items() if _is_audio_track(track)}
             video = None
             if settings.only != 'sound':
                 video = output.add_stream('libx264', rate=FPS)
@@ -749,19 +820,26 @@ def _render_once(project, resolve, target, *, progress, cancelled, options, repa
                             decoders.pop(track).close()
                         active[track] = clip
                         decoder_keys[track] = key
-                        if changed and clip is not None and (track == 'v1' or clip_audible(clip, audio_tracks[track], project['tracks'])):
-                            path = _media(resolved.__getitem__, clip, 'video' if track == 'v1' else 'audio')
+                        is_video = _is_video_track(track)
+                        if changed and clip is not None and (is_video or clip_audible(clip, audio_tracks[track], project['tracks'])):
+                            path = _media(resolved.__getitem__, clip, 'video' if is_video else 'audio')
                             if path is not None:
-                                decoder = (VideoReader(path, clip, width, height, cancelled) if track == 'v1' and speed_changed(clip)
-                                           else _VideoReader(path, clip['in'], width, height, cancelled, clip) if track == 'v1'
+                                decoder = (VideoReader(path, clip, width, height, cancelled) if is_video and speed_changed(clip)
+                                           else _VideoReader(path, clip['in'], width, height, cancelled, clip) if is_video
                                            else AudioReader(path, clip, cancelled) if audio_changed(clip)
                                            else _JoinedAudioReader(chain, cancelled, lead_store) if chain is not None
                                            else _AudioReader(path, _audio_start(clip), cancelled))
                                 decoders[track] = decoder
                 if video is not None and number >= settings.start:
-                    clip = active.get('v1')
-                    pixels = (decoders['v1'].pixels(clip['in'] + number - clip['start'])
-                              if clip is not None and 'v1' in decoders else black)
+                    pixels = None
+                    for vt in video_track_ids:
+                        vclip = active.get(vt)
+                        if vclip is not None and vt in decoders:
+                            frame_idx = vclip['in'] + number - vclip['start']
+                            pixels = (decoders[vt].pixels(frame_idx) if pixels is None
+                                      else decoders[vt].pixels(frame_idx, background=pixels))
+                    if pixels is None:
+                        pixels = black
                     # Text is placed on the timeline frame; its layout is proportional to the output size.
                     pixels = paint_project(pixels, _without_subtitles(project, settings), number, width, height)
                     frame = av.VideoFrame.from_ndarray(pixels, format='rgb24')
@@ -772,7 +850,7 @@ def _render_once(project, resolve, target, *, progress, cancelled, options, repa
                         if progress:
                             progress(written / total * .99)
                 mixed = np.zeros((2, SAMPLES_PER_FRAME), dtype=np.float32)
-                for track in ('a1', 'a2'):
+                for track in audio_track_ids:
                     clip = active.get(track)
                     if track not in audio_tracks:
                         continue

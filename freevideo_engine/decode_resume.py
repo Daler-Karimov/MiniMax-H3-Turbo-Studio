@@ -98,6 +98,51 @@ def _without_staged(value):
     return result
 
 
+def _is_sha256_hex(value):
+    return isinstance(value, str) and len(value) == 64 and all(ch in '0123456789abcdef' for ch in value)
+
+
+def _online_lora_stamp_refresh_only(left, right):
+    """Tolerate legacy raw manifest hash drift caused solely by in-place lora_file_stamps refreshes.
+
+    Earlier lora_online_cache versions rewrote manifest.json in place whenever a
+    sibling LoRA cache hardlink changed shared base weight NTFS/POSIX ctime,
+    altering the raw manifest SHA-256 without changing any model or adapter math.
+    For content-addressed vdn-online-lora-<key[:24]> caches, the directory name
+    and manifest lora_identity cryptographically bind every weight and adapter.
+    """
+    if not isinstance(left, dict) or not isinstance(right, dict):
+        return False
+    left_sha, right_sha = left.get('cache_manifest_sha256'), right.get('cache_manifest_sha256')
+    if not (_is_sha256_hex(left_sha) and _is_sha256_hex(right_sha)) or left_sha == right_sha:
+        return False
+    cache = left.get('cache')
+    if not isinstance(cache, str) or not cache or cache != right.get('cache'):
+        return False
+    if ({k: v for k, v in left.items() if k != 'cache_manifest_sha256'}
+            != {k: v for k, v in right.items() if k != 'cache_manifest_sha256'}):
+        return False
+    cache_dir = Path(cache)
+    manifest_path = cache_dir / 'manifest.json'
+    if not manifest_path.is_file():
+        return False
+    try:
+        if _digest(manifest_path) not in (left_sha, right_sha):
+            return False
+        manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+    except (OSError, ValueError, UnicodeError):
+        return False
+    if (not isinstance(manifest, dict)
+            or not isinstance(manifest.get('online_lora'), dict)
+            or not isinstance(manifest.get('lora_identity'), dict)
+            or not isinstance(manifest.get('lora_file_stamps'), dict)):
+        return False
+    expected_key = hashlib.sha256(
+        json.dumps(manifest['lora_identity'], sort_keys=True).encode()).hexdigest()
+    return (manifest.get('source_id') == expected_key
+            and cache_dir.name == 'vdn-online-lora-' + expected_key[:24])
+
+
 def same_identity(left, right):
     """Equal sampling identities, ignoring the plan's `staged` marker.
 
@@ -105,12 +150,55 @@ def same_identity(left, right):
     kept in the previous version) differs from today's plan of the same request
     only by that key; every field that decides the math is still compared.
     """
-    return _without_staged(left) == _without_staged(right)
+    left, right = _without_staged(left), _without_staged(right)
+    if left == right:
+        return True
+    return _online_lora_stamp_refresh_only(left, right)
 
 
 def same_canvas(saved, canvas):
     """The saved canvas equals the request's, ignoring the plan's `staged` marker."""
     return _canvas_without_staged(saved) == _canvas_without_staged(canvas)
+
+
+# Fields of `sampling_plan` that affect only the second-pass refinement schedule,
+# never the first pass (`first-pass.pt`) saved by a preview.
+FIRST_PASS_PLAN_IGNORE = frozenset(('staged', 'version', 'mode', 'refine_steps', 'total_steps',
+    'refine_schedule', 'video_sigmas', 'reason'))
+
+
+def _plan_for_first_pass(plan):
+    return {k: v for k, v in plan.items() if k not in FIRST_PASS_PLAN_IGNORE} if isinstance(plan, dict) else plan
+
+
+def _canvas_for_first_pass(canvas):
+    if isinstance(canvas, dict) and isinstance(canvas.get('sampling_plan'), dict):
+        return dict(canvas, sampling_plan=_plan_for_first_pass(canvas['sampling_plan']))
+    return canvas
+
+
+def _for_first_pass(value):
+    if not isinstance(value, dict):
+        return value
+    result = dict(value)
+    if 'sampling_plan' in result:
+        result['sampling_plan'] = _plan_for_first_pass(result['sampling_plan'])
+    if 'geometry' in result:
+        result['geometry'] = _canvas_for_first_pass(result['geometry'])
+    return result
+
+
+def same_first_pass_identity(left, right):
+    """Equal first-pass provenance, allowing a preview's second-pass step count to change."""
+    left, right = _for_first_pass(left), _for_first_pass(right)
+    if left == right:
+        return True
+    return _online_lora_stamp_refresh_only(left, right)
+
+
+def same_first_pass_canvas(saved, canvas):
+    """Equal canvas for preview first-pass reuse, ignoring second-pass step schedule fields."""
+    return _canvas_for_first_pass(saved) == _canvas_for_first_pass(canvas)
 
 
 def sampling_provenance(request):
@@ -291,13 +379,14 @@ def load_first_pass(request, torch):
     if not isinstance(prior, dict) or not first_pass_complete(previous):
         raise ValueError('Upscaling requires a finished preview')
     provenance = refine_provenance(request)
-    if (not same_identity(provenance, refine_provenance(prior))
-            or not same_identity(provenance, previous['refine_provenance'])):
+    if (not same_first_pass_identity(provenance, refine_provenance(prior))
+            or not same_first_pass_identity(provenance, previous['refine_provenance'])):
         raise ValueError('The preview does not match this request and its current inputs')
     canvas, first = request['geometry'], request['sampling_plan']['first']
     value = torch.load(str(paths['input']), map_location='cpu', weights_only=True)
     if (not isinstance(value, dict) or type(value.get('seed')) is not int or value['seed'] != request['seed']
-            or not same_canvas(value.get('geometry'), canvas) or not same_identity(value.get('refine_provenance'), provenance)):
+            or not same_first_pass_canvas(value.get('geometry'), canvas)
+            or not same_first_pass_identity(value.get('refine_provenance'), provenance)):
         raise ValueError('Preview first-pass provenance differs from its receipt')
     width, height, frames, fps = first['width'], first['height'], first['frames'], canvas['fps']
     if (any(type(n) is not int or n <= 0 for n in (width, height, frames, fps))

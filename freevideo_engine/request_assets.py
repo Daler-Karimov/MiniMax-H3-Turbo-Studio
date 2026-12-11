@@ -88,7 +88,9 @@ def inspect(root, machine, request, *, lora_names=None):
     if request.get('enhance'):
         items += _prompt_vlm(root)
     if lora_names is not None:
-        absent = [name for name in dict.fromkeys(request.get('loras') or []) if name not in set(lora_names)]
+        from .comfy_assets import match_lora_name
+        absent = [name for name in dict.fromkeys(request.get('loras') or [])
+                  if match_lora_name(name, lora_names) is None]
         if absent:
             items.append(dict(id='lora', kind='lora', files=len(absent), bytes=0, source='',
                               action='manual', names=absent[:8]))

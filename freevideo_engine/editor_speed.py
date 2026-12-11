@@ -108,17 +108,33 @@ class VideoReader:
         self.width, self.height, self.cancelled = width, height, cancelled
         self.capacity = max(1, min(VIDEO_CACHE_FRAMES, VIDEO_CACHE_BYTES // (width * height * 3)))
         self.cache = {}
+        self.raw_cache = {}
         self.peak_cached_frames = self.decode_passes = 0
         self.reader = None
         if not clip.get('reverse', False):
             self.reader = self.factory(path, clip['in'], width, height, cancelled, clip)
             self.decode_passes = 1
 
-    def pixels(self, number):
+    def pixels(self, number, background=None):
         from .editor_export import _check
+        from .editor_picture import place
         mapped = source_frame(self.clip, number - self.clip['in'])
         if self.reader is not None:
-            return self.reader.pixels(mapped)
+            return self.reader.pixels(mapped, background=background)
+        if background is not None:
+            if mapped not in self.raw_cache:
+                self.raw_cache.clear()
+                low = max(self.clip['in'], mapped - self.capacity + 1)
+                reader = self.factory(self.path, low, self.width, self.height, self.cancelled, self.clip)
+                try:
+                    self.decode_passes += 1
+                    for index in range(low, mapped + 1):
+                        _check(self.cancelled)
+                        self.raw_cache[index] = reader.raw_pixels(index).copy()
+                        self.peak_cached_frames = max(self.peak_cached_frames, len(self.raw_cache))
+                finally:
+                    reader.close()
+            return place(self.raw_cache[mapped], self.clip, self.width, self.height, background=background)
         if mapped not in self.cache:
             self.cache.clear()
             low = max(self.clip['in'], mapped - self.capacity + 1)
@@ -139,6 +155,7 @@ class VideoReader:
             self.reader.close()
             self.reader = None
         self.cache.clear()
+        self.raw_cache.clear()
 
 
 class AudioReader:

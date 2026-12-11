@@ -1,6 +1,6 @@
 // Shows @mentions of characters in the accent colour. The textarea keeps the text; while a mention is present a copy of
 // the text (same font, wrapping and scroll) is drawn over it and the textarea's own glyphs are made transparent.
-import {mentionRanges} from './cast_mention.js';
+import {mentionRanges} from './cast_mention.js?v=20261209-v55';
 
 const COPIED = ['fontFamily', 'fontSize', 'fontWeight', 'fontStyle', 'fontVariantLigatures', 'letterSpacing', 'wordSpacing', 'lineHeight',
     'textIndent', 'textTransform', 'tabSize', 'paddingTop', 'paddingRight', 'paddingBottom', 'paddingLeft', 'direction'];

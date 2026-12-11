@@ -1,11 +1,12 @@
 // Selection, page-local clipboard and group gestures. No system clipboard access.
-import * as model from './editor_model.js';
-import * as actionsModel from './editor_actions.js';
-import {copyContent, pasteContent, copyRange, pasteRange, playheadTargets, removableGaps as findGaps} from './editor_room.js';
-export {copyContent, pasteContent} from './editor_room.js';
+import * as model from './editor_model.js?v=20261210-v72';
+import * as actionsModel from './editor_actions.js?v=20261210-v72';
+import {copyContent, pasteContent, copyRange, pasteRange, playheadTargets, removableGaps as findGaps} from './editor_room.js?v=20261210-v72';
+export {copyContent, pasteContent} from './editor_room.js?v=20261210-v72';
 import {transportSnapPoints} from './editor_transport_model.js';
-import {unlockedIds} from './editor_audio_model.js';
-import {isTextTrack, textDropLocked} from './editor_text_model.js';
+import {unlockedIds} from './editor_audio_model.js?v=20261210-v72';
+import {restoreOriginal} from './editor_audio_rules.js?v=20261210-v72';
+import {isTextTrack, textDropLocked} from './editor_text_model.js?v=20261210-v72';
 
 const end = clip => clip.start + clip.frames;
 const busy = clip => ['queued', 'running'].includes(clip.pending);
@@ -80,10 +81,37 @@ export function createSelectionActions({state, t = en => en, actions = {}, clipb
         else if (error.code !== 'clipboard_empty') actions.editError?.(error);
         return {ok: false, reason: error.code};
     }
-    function run(key) {
+    function run(key, options = {}) {
         try {
             const ids = selectedIds(state.record, state.selection);
             if (key === 'a') { state.select(selection(unlockedIds(state.record))); return {ok: true}; }
+            if (key === 'unlink') {
+                const members = all(state.record).filter(clip => ids.includes(clip.id) && clip.link);
+                if (!members.length) return {ok: false, reason: 'link'};
+                const focusId = options.focusId && ids.includes(options.focusId) ? options.focusId : null;
+                const videoIds = state.record.tracks.filter(t => t.kind === 'video').flatMap(t => t.clips)
+                    .filter(clip => ids.includes(clip.id)).map(clip => clip.id);
+                const nextSel = focusId ? selection([focusId]) : videoIds.length ? selection(videoIds) : selection(ids);
+                state.apply(t('Detach audio', '分离声音'), record => actionsModel.unlinkParts(record, ids), {selectionAfter: nextSel});
+                return {ok: true};
+            }
+            if (key === 'delete-video' || key === 'delete-audio') {
+                const kind = key === 'delete-video' ? 'video' : 'audio';
+                const keepKind = kind === 'video' ? 'audio' : 'video';
+                const survivors = state.record.tracks.filter(t => t.kind === keepKind).flatMap(t => t.clips)
+                    .filter(clip => ids.includes(clip.id)).map(clip => clip.id);
+                const label = kind === 'video' ? t('Delete video only', '仅删除画面') : t('Delete audio only', '仅删除声音');
+                const fn = kind === 'video' ? actionsModel.removeVideoOnly : actionsModel.removeAudioOnly;
+                state.apply(label, record => fn(record, ids), {selectionAfter: survivors.length ? selection(survivors) : null});
+                return {ok: true};
+            }
+            if (key === 'reattach') {
+                const video = state.record.tracks.filter(t => t.kind === 'video').flatMap(t => t.clips)
+                    .find(clip => ids.includes(clip.id) && !clip.link && clip.detached_from);
+                if (!video) return {ok: false, reason: 'restore_audio'};
+                state.apply(t('Reattach audio', '放回原声'), record => restoreOriginal(record, video.id));
+                return {ok: true};
+            }
             if (['b', 'q', 'w'].includes(key) && !playheadIds(state.record, state.selection, state.playhead).length) {
                 actions.notify?.(t('Select a clip and move the playhead onto it.', '先选中片段，再把播放头移到片段上。'));
                 return {ok: false, reason: 'playhead'};
@@ -187,7 +215,7 @@ export function createSelectionGestures({state, element, content, scroll, clips,
     // Q2: a box drawn with Ctrl or Cmd adds to the selection; otherwise it replaces it.
     const adding = g => g.modifiers.ctrlKey || g.modifiers.metaKey;
     function begin(event) {
-        if (event.button !== 0 || !event.isPrimary || gesture || event.target.closest('.fv-ed-ruler, .fv-ed-playhead-handle, .fv-ed-track-zoom, .fv-ed-clip-popover, .fv-ed-track-heads')) return false;
+        if (event.button !== 0 || !event.isPrimary || gesture || event.target.closest('.fv-ed-ruler, .fv-ed-playhead-handle, .fv-ed-playhead, .fv-ed-track-zoom, .fv-ed-clip-popover, .fv-ed-track-heads')) return false;
         const hit = hitTest(event), p = point(event), id = hit.item?.clip.id;
         if (id && lockedIds(state.record).has(id)) return false;
         const inScroll = scroll.contains(event.target), bottom = Math.max(...[...rows.values()].map(row => row.top + row.height));

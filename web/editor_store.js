@@ -1,4 +1,4 @@
-import {copyName} from './editor_model.js';
+import {copyName} from './editor_model.js?v=20261210-v72';
 import {generationSize} from './editor_generation.js';
 // HTTP and scheduling live here; records and editing stay in the data modules.
 const clockDefault = {now: () => Date.now(), setTimeout: (fn, ms) => setTimeout(fn, ms), clearTimeout: id => clearTimeout(id)};
@@ -125,9 +125,14 @@ export function createSaveQueue({write, read, onSaved = () => {}, onConflict = (
                 else { saveOutbox(localKey, null); retained = false; clock.clearTimeout(heartbeat); heartbeat = null; }
             } catch (error) {
                 failed = true; failure = error;
+                const rejected = error?.status >= 400 && error.status < 500 && error.status !== 409;
+                if (rejected && pending) {
+                    attempt = null;
+                    retry = 0;
+                }
                 if (!disposed) {
                     retain({...(pending || sent), ...(meta || {})});
-                    schedule(Math.min(30000, 1000 * 2 ** retry++)); onError(error);
+                    schedule(rejected && pending ? delay : Math.min(30000, 1000 * 2 ** retry++)); onError(error);
                 }
             }
         })().finally(() => {
@@ -137,7 +142,18 @@ export function createSaveQueue({write, read, onSaved = () => {}, onConflict = (
         return inFlight;
     }
     return {
-        enqueue(record) { if (!disposed) { pending = copy(record); if (!record.id) createOperation ||= operationId(); retain({...pending, ...(meta || {})}); schedule(delay); } },
+        enqueue(record) {
+            if (!disposed) {
+                pending = copy(record);
+                if (!record.id) createOperation ||= operationId();
+                if (failed && attempt && failure?.status >= 400 && failure.status < 500 && failure.status !== 409) {
+                    attempt = null; retry = 0;
+                    clock.clearTimeout(timer); timer = null;
+                }
+                retain({...pending, ...(meta || {})});
+                schedule(delay);
+            }
+        },
         async flush() {
             clock.clearTimeout(timer); timer = null;
             if (inFlight) await inFlight;

@@ -105,6 +105,7 @@ function addPatch(patch) {
 }
 function collect(node, notify = true) {
     dirty.delete(node);
+    if (node?.freevideoEditorOpen) return;
     const next = promptDraft(node), state = watched.get(node);
     if (!next) return;
     const previous = state?.last || {text: null, versions: null};
@@ -128,6 +129,7 @@ function collect(node, notify = true) {
 }
 
 export function rememberPromptDraft(api, node) {
+    if (node?.freevideoEditorOpen) return;
     dirty.add(node);
     // Compound edits finish their widget callbacks and properties in this turn.
     queueMicrotask(() => { if (dirty.has(node)) collect(node); });

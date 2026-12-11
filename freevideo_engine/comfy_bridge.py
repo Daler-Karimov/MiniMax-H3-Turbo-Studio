@@ -857,7 +857,7 @@ def installation(source=None, environ=None):
 
 def validate_request(prompt, width, height, seconds, seed, *, continue_from=None, frames=None,
                      two_pass=True, preview=False, refine_from=None, media=None):
-    if not isinstance(prompt, str) or not prompt.strip():
+    if not isinstance(prompt, str):
         raise ValueError('Enter a prompt describing the video and its audio.')
     if type(seed) is not int or not 0 <= seed <= 2**53 - 1:
         raise ValueError('Seed must be an integer between 0 and 9007199254740991.')
@@ -933,12 +933,15 @@ def preview_update(current, event):
 
 
 def progress_message(event):
-    from .sampling_progress import progress_message as sampling_message
-    sampling = sampling_message(event)
-    if sampling is not None:
-        sampling['timing_phase'] = 'sampling'
-        return sampling
     name = event.get('event')
+    # Let `loaded` fall through to the explicit load-phase handler below rather than emitting
+    # sampling 0 / 8 (which would flash briefly before first_pass_reused or Max sampling_start).
+    if name != 'loaded':
+        from .sampling_progress import progress_message as sampling_message
+        sampling = sampling_message(event)
+        if sampling is not None:
+            sampling['timing_phase'] = 'sampling'
+            return sampling
     if name == 'encoder_phase':
         labels = {
             'worker_import': 'Starting text encoder',
@@ -1123,10 +1126,16 @@ def preview_request(output_directory, relative):
     return video, state
 
 
-def upscale_command(state, output, video, resources):
+def upscale_command(state, output, video, resources, *, refine_steps=None):
     """The preview's own generate arguments, refining it into a new output."""
     tail = state['command'][state['command'].index('generate') + 1:]
+    encoded_snap = Path(video).with_suffix('.artifacts') / 'continuation-encoded.safetensors'
+    use_encoded = encoded_snap.is_file()
     replaced = {'--' + field.replace('_', '-') for field in list(state.get('resources') or {}) + list(resources)}
+    if use_encoded:
+        replaced.update({'--continuation-snapshot', '--continuation-snapshot-sha256'})
+    if refine_steps is not None:
+        replaced.add('--refine-steps')
     arguments, index = [], 0
     while index < len(tail):
         flag = tail[index]
@@ -1140,9 +1149,15 @@ def upscale_command(state, output, video, resources):
             continue
         arguments.append(flag)
         index += 1
+    if refine_steps is not None:
+        arguments += ['--refine-steps', str(refine_steps)]
     for field, reserve in resources.items():
         if reserve is not None:
             arguments += ['--' + field.replace('_', '-'), str(reserve)]
+    if '--continue-from' in arguments and use_encoded:
+        from .decode_resume import _digest
+        arguments += ['--continuation-snapshot', str(encoded_snap),
+                      '--continuation-snapshot-sha256', _digest(encoded_snap)]
     return arguments + ['--refine-from', str(video)]
 
 
@@ -1195,8 +1210,8 @@ def generate(prompt, width, height, seconds, seed, output_directory, *,
         raise ValueError('Voice reference must be a boolean')
     if type(hide_tail) is not bool:
         raise ValueError('Hide tail must be a boolean')
+    from .continuation import validate_route
     if continue_from is not None:
-        from .continuation import validate_route
         validate_route(two_pass=two_pass, preview=preview, refine_from=refine_from)
     if type(two_pass) is not bool:
         raise ValueError('Two-pass generation must be a boolean')
@@ -1210,25 +1225,38 @@ def generate(prompt, width, height, seconds, seed, output_directory, *,
     upscale = None
     if refine_from:
         # An upscale continues the preview's own request: its prompt, seed,
-        # canvas, steps and inputs, not whatever the editor shows now.
+        # canvas, steps, continuation and inputs, not whatever the editor shows now.
         upscale = preview_request(output_directory, refine_from)
         _, previous = upscale
         arguments = previous['command'][previous['command'].index('generate') + 1:]
         prompt = (Path(previous['output']).parent / 'prompt.txt').read_text(encoding='utf-8')
         width, height = previous['geometry']['width'], previous['geometry']['height']
         seconds, seed = previous['geometry']['seconds'], previous['seed']
+        frames = previous['geometry'].get('frames')
+        continue_from = argument(arguments, '--continue-from')
+        first_frame_reference = '--first-frame-reference' in arguments
+        voice_reference = '--voice-reference' in arguments
+        hide_tail = '--hide-tail' in arguments
         two_pass, preview = True, False
         base_steps = int(argument(arguments, '--base-steps', 8))
-        refine_steps = int(argument(arguments, '--refine-steps', 3))
+        saved_refine_steps = int(argument(arguments, '--refine-steps', 3))
+        if (type(refine_steps) is not int or not (1 <= refine_steps <= 31)
+                or (refine_steps != 3 and refine_steps >= base_steps)):
+            refine_steps = saved_refine_steps
         # The second pass never uses a step cache; the preview's own command keeps its flag.
         step_cache = argument(arguments, '--step-cache')
-    if preview or upscale:
-        # A preview stays the quick half-size first pass, and its upscale continues that same pass.
-        upscale_factor = 2
+        saved_scale = argument(arguments, '--upscale-factor')
+        if saved_scale is not None:
+            parsed_scale = float(saved_scale)
+            upscale_factor = int(parsed_scale) if parsed_scale.is_integer() else parsed_scale
+        else:
+            upscale_factor = 2
     from .preview import validate_flags
     validate_flags(preview, upscale, two_pass, base_steps)
     from .two_pass import validate_steps
     validate_steps(base_steps, refine_steps, two_pass)
+    if not isinstance(prompt, str) or not prompt.strip():
+        prompt = 'smooth continuous motion, seamless scene continuation' if continue_from else 'smooth transition, seamless cinematic scene, high quality'
     canvas = validate_request(prompt, width, height, seconds, seed, continue_from=continue_from, frames=frames)
     source = Path(source or source_root()).resolve()
     root, machine = installation(source, environ)
@@ -1237,7 +1265,7 @@ def generate(prompt, width, height, seconds, seed, output_directory, *,
     def check_ending():
         from .continuation_tail import check
         from .two_pass import sampling_canvas
-        check(continue_from, sampling_canvas(canvas)[0])
+        check(continue_from, sampling_canvas(canvas, staged=bool(preview or upscale))[0])
 
     if step_cache == 'fbcache' and machine.get('device_backend') == 'mps':
         # Only the audio-video EasyCache is ported to Mac: the request samples every step,
@@ -1245,20 +1273,35 @@ def generate(prompt, width, height, seconds, seed, output_directory, *,
         logging.warning('[FreeVideo] The first-block cache is not available on Mac yet; sampling every step.')
         step_cache = None
     if continue_from is not None:
-        validate_route(backend=machine.get('device_backend', 'cuda'))
-        from .continuation import MISSING, prepare, summary
+        validate_route(backend=machine.get('device_backend', 'cuda'),
+                       two_pass=two_pass, preview=preview, refine_from=refine_from)
+        from .continuation import MISSING, prepare, restore_snapshot, summary
         from .two_pass import sampling_canvas
-        # A continuation takes no media or preview, so its sampled size is known here; the snapshot
-        # of the previous segment was written for that canvas, not for the requested size.
-        try:
-            continuation = prepare(continue_from, sampling_canvas(canvas)[0], directory=root / 'continuations')
-        except ValueError as error:
-            if str(error) != MISSING:
-                raise
-            # A video with no stored context (single-pass, an earlier version, a replaced file) is
-            # continued from its own ending, which the engine reads and encodes. Only a video whose
-            # ending cannot be used stops here, before anything is loaded.
-            check_ending()
+        sampled_for_cont = sampling_canvas(canvas, staged=bool(preview or upscale))[0]
+        if upscale:
+            prev_args = upscale[1]['command'][upscale[1]['command'].index('generate') + 1:]
+            enc_path = Path(upscale[0]).with_suffix('.artifacts') / 'continuation-encoded.safetensors'
+            if enc_path.is_file():
+                from .decode_resume import _digest
+                snap_path, snap_sha = str(enc_path), _digest(enc_path)
+            else:
+                snap_path = argument(prev_args, '--continuation-snapshot')
+                snap_sha = argument(prev_args, '--continuation-snapshot-sha256')
+            if snap_path and snap_sha and Path(snap_path).is_file():
+                try:
+                    continuation = restore_snapshot(snap_path, snap_sha, sampled_for_cont)
+                except ValueError:
+                    continuation = None
+        if continuation is None:
+            try:
+                continuation = prepare(continue_from, sampled_for_cont, directory=root / 'continuations')
+            except ValueError as error:
+                if str(error) != MISSING:
+                    raise
+                # A video with no stored context (single-pass, an earlier version, a replaced file) is
+                # continued from its own ending, which the engine reads and encodes. Only a video whose
+                # ending cannot be used stops here, before anything is loaded.
+                check_ending()
     # The engine decides the same way from the same record: whether the film's first frame is there to use.
     # An ending encoded from the file has no first frame of the film to give.
     anchored = False
@@ -1304,20 +1347,21 @@ def generate(prompt, width, height, seconds, seed, output_directory, *,
             command.append('--first-frame-reference')
         if voice_reference:
             command.append('--voice-reference')
-        if continuation is not None:
+        if continuation is not None and not upscale:
             from .continuation import persist_snapshot
             continuation = persist_snapshot(continuation, run / 'continuation-source.safetensors')
             command += ['--continuation-snapshot', continuation['snapshot'],
                         '--continuation-snapshot-sha256', continuation['snapshot_sha256']]
     if upscale:
-        command = command[:command.index('generate') + 1] + upscale_command(upscale[1], output, upscale[0], resources)
+        command = command[:command.index('generate') + 1] + upscale_command(
+            upscale[1], output, upscale[0], resources, refine_steps=refine_steps)
     else:
         for field, reserve in resources.items():
             if reserve is not None:
                 command += ['--' + field.replace('_', '-'), str(reserve)]
         if preview:
             command.append('--preview')
-    if hide_tail:
+    if hide_tail and '--hide-tail' not in command:
         command.append('--hide-tail')
     state = {'status': 'starting', 'geometry': canvas, 'seed': seed, 'installation': str(root),
              'command': command, 'output': str(output), 'source': str(source), 'resources': resources}
@@ -1426,6 +1470,7 @@ def generate(prompt, width, height, seconds, seed, output_directory, *,
             from .continuation import ADALN_TASK, ANCHOR_ADALN_TASK, MISSING, validate_snapshot, summary
             validate_route(task='ref2va' if anchored or pictured else task_for(extra.get('media', {})),
                            anchor=anchored or pictured,
+                           two_pass=two_pass, preview=preview, refine_from=refine_from,
                            media=extra.get('media'))
             if continuation is not None:
                 try:
@@ -1580,7 +1625,8 @@ def generate(prompt, width, height, seconds, seed, output_directory, *,
             if continuation is None and receipt:
                 # The ending was encoded by the engine, which is where the real counters come from.
                 state['continuation'] = dict(receipt)
-            state['continuation']['audio_lead_in_samples'] = receipt.get('audio_lead_in_samples', 0)
+            if isinstance(state.get('continuation'), dict):
+                state['continuation']['audio_lead_in_samples'] = receipt.get('audio_lead_in_samples', 0)
         if comfy_metadata:
             # Dropping the video on the canvas restores this graph, as with ComfyUI's own video nodes.
             # Written before the result cache records the file's size and hash.
@@ -1607,6 +1653,22 @@ def generate(prompt, width, height, seconds, seed, output_directory, *,
             state['result_cache'].update(stored=stored is True, store_inspection=timing)
         send_progress({'label': 'Preview saved' if preview else 'Video + audio saved', 'phase': 'complete',
                        'done': completed_steps, 'total': completed_steps})
+        if not preview:
+            try:
+                # Remove intermediate artifacts upon final video completion.
+                # Preview runs must keep video.artifacts (first-pass.pt, first-pass.engine.json,
+                # video.json, conditioning.pt) so second-pass refine_from can continue from them;
+                # release_decoded() above already removed bulky decoded rgb.npy/audio.npy/audio.wav.
+                artifacts_dir = output.parent / 'video.artifacts'
+                if artifacts_dir.is_dir():
+                    import shutil
+                    shutil.rmtree(artifacts_dir, ignore_errors=True)
+                for intermediate in output.parent.glob('*.npy'):
+                    intermediate.unlink(missing_ok=True)
+                for intermediate in output.parent.glob('*.pt'):
+                    intermediate.unlink(missing_ok=True)
+            except Exception:
+                pass
         try:
             # The validated request report is on disk. This advisory refresh
             # must never change a successful generation's result.

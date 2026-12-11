@@ -1,4 +1,4 @@
-import {continuationUpscale} from './sampling_effort.js';
+import {continuationUpscale} from './sampling_effort.js?v=20261207-v46';
 export const EXTEND_PROPERTY = 'freevideo_extend';
 export const EXTEND_TEXT = Object.freeze({
     action: ['Extend', '接着生成'],
@@ -22,7 +22,7 @@ export function canExtend(record) {
 export function extendVideoURL(record) {
     const split = record.video.lastIndexOf('/');
     return '/view?' + new URLSearchParams({filename: record.video.slice(split + 1),
-        subfolder: split < 0 ? '' : record.video.slice(0, split), type: 'output'});
+        subfolder: split < 0 ? '' : record.video.slice(0, split), type: record.type || 'output'});
 }
 
 // 'ok'; 'missing' only when the server answered 404 or 410; 'unknown' when offline, timed out or any other answer.
@@ -117,7 +117,7 @@ export function extendSnapshot(snapshot, node, source, {multiple = false} = {}) 
     const copy = structuredClone(snapshot), inputs = copy.output[String(node)].inputs;
     inputs.width = source.geometry.width; inputs.height = source.geometry.height;
     const factor = continuationUpscale(inputs.base_steps ?? 8, inputs.two_pass, inputs.refine_steps ?? 3, inputs.step_cache, inputs.upscale_factor);
-    inputs.preview = false; inputs.refine_from = ''; inputs.two_pass = true;
+    inputs.preview = multiple ? false : Boolean(inputs.preview); inputs.refine_from = ''; inputs.two_pass = true;
     for (const [key, value] of [['base_steps', 8], ['refine_steps', 3], ['step_cache', 'none'], ['upscale_factor', factor]]) if (key in inputs) inputs[key] = value;
     // A continuation takes no first or last frame and no pre-encoded conditioning.
     for (const key of ['first', 'last', 'conditioning']) delete inputs[key];
@@ -128,7 +128,36 @@ export function extendSnapshot(snapshot, node, source, {multiple = false} = {}) 
         // The continuation's own last frames stand in for connected media; the panel's pictures (characters, references)
         // go with it, and the engine keeps up to three of them (continuation.PICTURES_MAX).
         for (const key of Object.keys(media.inputs)) if (key !== 'assets') delete media.inputs[key];
+        let assets = [];
+        try {
+            assets = JSON.parse(media.inputs.assets || '[]');
+            if (!Array.isArray(assets)) assets = [];
+        } catch { assets = []; }
+        // Clean out any static first frame and auto-bridge PNGs so continuation uses latent tail;
+        // keep references and any explicit user-chosen last frame (converted to reference for multi-part chains).
+        assets = assets.filter(a => a.role !== 'first' && !/^frame-\d+\.png$/i.test(a.file || ''));
+        if (multiple) {
+            assets = assets.map(a => a.role === 'last' ? { ...a, role: 'reference' } : a);
+        }
+        media.inputs.assets = JSON.stringify(assets);
     }
+    // Also synchronize live LiteGraph FreeVideoMedia node so Nodes view doesn't display frame-*.png or stale first frame
+    try {
+        const graphNodes = globalThis.app?.graph?._nodes || [];
+        const liveMedia = graphNodes.find(n => n.type === 'FreeVideoMedia' || n.comfyClass === 'FreeVideoMedia');
+        if (liveMedia) {
+            const w = liveMedia.widgets?.find(w => w.name === 'assets');
+            if (w) {
+                let liveAssets = JSON.parse(w.value || '[]');
+                if (Array.isArray(liveAssets)) {
+                    liveAssets = liveAssets.filter(a => a.role !== 'first' && !/^frame-\d+\.png$/i.test(a.file || ''));
+                    w.value = JSON.stringify(liveAssets);
+                    liveMedia.graph?.change();
+                    window.dispatchEvent(new CustomEvent('freevideo-media', { detail: liveMedia.id }));
+                }
+            }
+        }
+    } catch {}
     return copy;
 }
 

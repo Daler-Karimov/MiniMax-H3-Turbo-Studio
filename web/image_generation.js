@@ -80,10 +80,10 @@ export function createImageGenClient(fetchImpl = globalThis.fetch.bind(globalThi
     }
     return {
         info,
-        async generate({prompt, width, height, images = [], mask, seed, cast_view}) {
+        async generate({prompt, width, height, images = [], mask, seed, cast_view, ...rest}) {
             const value = await post('generate', {[p.prompt]: prompt, [p.width]: width, [p.height]: height,
                 [p.images]: images, ...(mask ? {[p.mask]: mask} : {}), ...(seed === undefined ? {} : {[p.seed]: seed}),
-                ...(cast_view === 'back' ? {cast_view} : {})});
+                ...(cast_view === 'back' ? {cast_view} : {}), ...rest});
             return {...value, job: value[p.job]};
         },
         async status(job) {
@@ -473,7 +473,20 @@ export function createImageGenSession({client, prepare, apply, onChange = () => 
             if (!alive()) return;
             if (state.stage === 'upload') emit({stage: ''});
             const withImages = images.length > 0;
-            const row = await client.generate({prompt: request.prompt, width: context.width, height: context.height, images, mask});
+            const row = await client.generate({
+                prompt: request.prompt,
+                negative_prompt: request.negative_prompt,
+                model: request.model,
+                steps: request.steps,
+                cfg_scale: request.cfg_scale,
+                seed: request.seed,
+                sampler: request.sampler,
+                scheduler: request.scheduler,
+                width: context.width,
+                height: context.height,
+                images,
+                mask
+            });
             const {job} = row;
             if (!job) throw failure(row.error, row);
             if (row.fitted) emit({fitted: row.fitted});
@@ -547,6 +560,9 @@ export function createImageGeneration({client, renderer, t, getDoc, getSelection
     library = [], resolve = file => file, icon = () => '', onRatioChange, onPlace, productVersion, fetchApi, resumeKey = null}) {
     let mode = 'edit', prompt = '', mounted = null, references = [], tier = 'standard', past = [];
     let promptRequired = false, attentionTimer = null;
+    let selectedModel = null, negativePrompt = '', steps = 8, cfgScale = 1.0, seed = -1;
+    let sampler = 'euler', scheduler = 'simple';
+    let syncStepsUI = null, syncCfgUI = null;
     const copies = new Map();
     // A reference is sent no larger than the largest picture the service makes.
     async function referencePNG(file) {
@@ -597,7 +613,18 @@ export function createImageGeneration({client, renderer, t, getDoc, getSelection
             }
             return;
         }
-        return session.start({mode, prompt, references: chosen()});
+        return session.start({
+            mode,
+            prompt,
+            negative_prompt: negativePrompt,
+            model: selectedModel,
+            steps,
+            cfg_scale: cfgScale,
+            seed,
+            sampler,
+            scheduler,
+            references: chosen()
+        });
     }
     function drawEdited(canvas) {
         try {
@@ -765,6 +792,33 @@ export function createImageGeneration({client, renderer, t, getDoc, getSelection
             size.hidden = !empty || tiers.length < 2; size.set(tier);
             size.querySelectorAll('button').forEach(b => { b.disabled = state.running; });
         }
+        if (mounted.modelSelect && state.info?.models?.length) {
+            const currentIds = Array.from(mounted.modelSelect.options).map(o => o.value).join(',');
+            const newIds = state.info.models.map(m => m.id).join(',');
+            if (currentIds !== newIds) {
+                mounted.modelSelect.replaceChildren();
+                for (const m of state.info.models) {
+                    const opt = el('option', m.title || m.name);
+                    opt.value = m.id;
+                    opt.dataset.defaultSteps = String(m.default_steps || 8);
+                    opt.dataset.defaultCfg = String(m.default_cfg || 1.0);
+                    opt.dataset.isTurbo = String(!!m.is_turbo);
+                    mounted.modelSelect.append(opt);
+                }
+                if (selectedModel && state.info.models.some(m => m.id === selectedModel)) {
+                    mounted.modelSelect.value = selectedModel;
+                } else {
+                    selectedModel = state.info.models[0].id;
+                    mounted.modelSelect.value = selectedModel;
+                    steps = state.info.models[0].default_steps || 8;
+                    cfgScale = state.info.models[0].default_cfg || 1.0;
+                    syncStepsUI?.();
+                    syncCfgUI?.();
+                }
+            }
+            mounted.modelSelect.disabled = disabled;
+            if (mounted.settingsBtn) mounted.settingsBtn.disabled = disabled;
+        }
         group.querySelectorAll('button').forEach(b => {
             b.disabled = disabled || (empty && b.dataset.value === 'edit');
             b.setAttribute('aria-pressed', String(b.dataset.value === mode));
@@ -830,12 +884,141 @@ export function createImageGeneration({client, renderer, t, getDoc, getSelection
             ratio.onchange = changed;
             shape.append(ratio, size);
         }
+        const modelSelect = el('select', null, 'fv-ie-select fv-ie-gen-model');
+        modelSelect.id = 'fv-ie-gen-model';
+        modelSelect.setAttribute('aria-label', t('Model', 'Модель'));
+        modelSelect.title = t('Image generation model', 'Модель генерации изображений');
+        modelSelect.onchange = () => {
+            selectedModel = modelSelect.value;
+            const opt = modelSelect.selectedOptions?.[0];
+            if (opt?.dataset) {
+                const defSteps = Number(opt.dataset.defaultSteps);
+                const defCfg = Number(opt.dataset.defaultCfg);
+                if (defSteps) { steps = defSteps; syncStepsUI?.(); }
+                if (defCfg) { cfgScale = defCfg; syncCfgUI?.(); }
+            }
+        };
+
+        const settingsPopover = el('div', null, 'fv-ie-gen-settings-popover');
+        settingsPopover.hidden = true;
+
+        const popTitle = el('div', null, 'fv-ie-gen-settings-title');
+        const popTitleText = el('span', t('Generation Settings', 'Настройки генерации'));
+        const popClose = button('✕', t('Close', 'Закрыть'), () => toggleSettings(false), 'fv-ie-button fv-ie-gen-close-btn');
+        popTitle.append(popTitleText, popClose);
+
+        const negRow = el('div', null, 'fv-ie-gen-row');
+        const negLabel = el('label', t('Negative Prompt', 'Негативный промпт'), 'fv-ie-gen-label');
+        const negTextarea = el('textarea', null, 'fv-ie-gen-neg');
+        negTextarea.rows = 2;
+        negTextarea.placeholder = t('blurry, low quality, distorted, extra limbs...', 'размыто, плохое качество, артефакты...');
+        negTextarea.value = negativePrompt;
+        negTextarea.oninput = () => { negativePrompt = negTextarea.value; };
+        negRow.append(negLabel, negTextarea);
+
+        const stepsRow = el('div', null, 'fv-ie-gen-row');
+        const stepsLabel = el('label', null, 'fv-ie-gen-label');
+        const stepsValSpan = el('span', String(steps), 'fv-ie-gen-val');
+        stepsLabel.append(t('Steps: ', 'Шаги: '), stepsValSpan);
+        const stepsWrap = el('div', null, 'fv-ie-gen-range-wrap');
+        const stepsRange = el('input', null, 'fv-ie-range');
+        stepsRange.type = 'range'; stepsRange.min = '1'; stepsRange.max = '60'; stepsRange.value = String(steps);
+        const stepsNum = el('input', null, 'fv-ie-input-num');
+        stepsNum.type = 'number'; stepsNum.min = '1'; stepsNum.max = '100'; stepsNum.value = String(steps);
+        syncStepsUI = () => {
+            stepsValSpan.textContent = String(steps);
+            stepsRange.value = String(steps);
+            stepsNum.value = String(steps);
+        };
+        stepsRange.oninput = () => { steps = Number(stepsRange.value); syncStepsUI(); };
+        stepsNum.oninput = () => {
+            const v = Math.max(1, Math.min(100, Number(stepsNum.value) || 1));
+            steps = v; syncStepsUI();
+        };
+        stepsWrap.append(stepsRange, stepsNum);
+        stepsRow.append(stepsLabel, stepsWrap);
+
+        const cfgRow = el('div', null, 'fv-ie-gen-row');
+        const cfgLabel = el('label', null, 'fv-ie-gen-label');
+        const cfgValSpan = el('span', String(cfgScale), 'fv-ie-gen-val');
+        cfgLabel.append(t('CFG Scale: ', 'CFG Scale: '), cfgValSpan);
+        const cfgWrap = el('div', null, 'fv-ie-gen-range-wrap');
+        const cfgRange = el('input', null, 'fv-ie-range');
+        cfgRange.type = 'range'; cfgRange.min = '0.5'; cfgRange.max = '20'; cfgRange.step = '0.5'; cfgRange.value = String(cfgScale);
+        const cfgNum = el('input', null, 'fv-ie-input-num');
+        cfgNum.type = 'number'; cfgNum.min = '0.5'; cfgNum.max = '30'; cfgNum.step = '0.5'; cfgNum.value = String(cfgScale);
+        syncCfgUI = () => {
+            cfgValSpan.textContent = String(cfgScale);
+            cfgRange.value = String(cfgScale);
+            cfgNum.value = String(cfgScale);
+        };
+        cfgRange.oninput = () => { cfgScale = Number(cfgRange.value); syncCfgUI(); };
+        cfgNum.oninput = () => {
+            const v = Math.max(0.5, Math.min(30, Number(cfgNum.value) || 1));
+            cfgScale = v; syncCfgUI();
+        };
+        cfgWrap.append(cfgRange, cfgNum);
+        cfgRow.append(cfgLabel, cfgWrap);
+
+        const seedRow = el('div', null, 'fv-ie-gen-row');
+        const seedLabel = el('label', t('Seed (-1 for random):', 'Сид (-1 случайный):'), 'fv-ie-gen-label');
+        const seedWrap = el('div', null, 'fv-ie-gen-seed-wrap');
+        const seedInput = el('input', null, 'fv-ie-gen-seed-input');
+        seedInput.type = 'number'; seedInput.placeholder = '-1';
+        seedInput.value = seed >= 0 ? String(seed) : '';
+        seedInput.oninput = () => {
+            seed = seedInput.value.trim() !== '' ? Number(seedInput.value) : -1;
+        };
+        const diceBtn = button('🎲', t('Random seed', 'Случайный сид'), () => {
+            seed = Math.floor(Math.random() * 1000000000);
+            seedInput.value = String(seed);
+        }, 'fv-ie-button fv-ie-gen-dice');
+        seedWrap.append(seedInput, diceBtn);
+        seedRow.append(seedLabel, seedWrap);
+
+        const samplersRow = el('div', null, 'fv-ie-gen-row');
+        const samplersLabel = el('label', t('Sampler & Scheduler:', 'Семплер и планировщик:'), 'fv-ie-gen-label');
+        const samplersWrap = el('div', null, 'fv-ie-gen-samplers-wrap');
+        const samplerSelect = el('select', null, 'fv-ie-select');
+        for (const s of ['euler', 'euler_ancestral', 'dpmpp_2m', 'dpmpp_sde', 'res_multistep']) {
+            const opt = el('option', s); opt.value = s;
+            if (s === sampler) opt.selected = true;
+            samplerSelect.append(opt);
+        }
+        samplerSelect.onchange = () => { sampler = samplerSelect.value; };
+        const schedulerSelect = el('select', null, 'fv-ie-select');
+        for (const sch of ['simple', 'normal', 'karras', 'sgm_uniform', 'turbo']) {
+            const opt = el('option', sch); opt.value = sch;
+            if (sch === scheduler) opt.selected = true;
+            schedulerSelect.append(opt);
+        }
+        schedulerSelect.onchange = () => { scheduler = schedulerSelect.value; };
+        samplersWrap.append(samplerSelect, schedulerSelect);
+        samplersRow.append(samplersLabel, samplersWrap);
+
+        settingsPopover.append(popTitle, negRow, stepsRow, cfgRow, seedRow, samplersRow);
+
+        function toggleSettings(force) {
+            const show = force !== undefined ? force : settingsPopover.hidden;
+            settingsPopover.hidden = !show;
+            settingsBtn.classList.toggle('fv-ie-active', show);
+        }
+
+        const onDocClick = (e) => {
+            if (!settingsPopover.hidden && !settingsPopover.contains(e.target) && !settingsBtn.contains(e.target)) {
+                toggleSettings(false);
+            }
+        };
+        document.addEventListener('pointerdown', onDocClick);
+
+        const settingsBtn = button('⚙', t('Generation Settings', 'Настройки генерации'), () => toggleSettings(), 'fv-ie-button fv-ie-gen-settings-btn');
+
         const field = el('div', null, 'fv-ie-gen-field');
         const refs = el('div', null, 'fv-ie-gen-refs'); refs.setAttribute('role', 'list');
         refs.setAttribute('aria-label', t('Reference images', '参考图'));
         const box = el('div', null, 'fv-ie-gen-box');
         const input = el('textarea', null, 'fv-ie-gen-prompt'); input.rows = 1; input.maxLength = 2000; input.value = prompt;
-        box.append(input); field.append(refs, box, historyMenu());
+        box.append(input); field.append(refs, box, settingsBtn, historyMenu());
         const note = el('div', '', 'fv-ie-opt-note fv-ie-gen-note'); note.setAttribute('role', 'status');
         const action = button(t('Generate', '生成'), null, () => {
             const now = session.state(), pack = !now.running && now.info && !now.info.installed ? packView(now.info, t) : null;
@@ -846,9 +1029,10 @@ export function createImageGeneration({client, renderer, t, getDoc, getSelection
         meter.setAttribute('role', 'progressbar'); meter.setAttribute('aria-label', t('Generate with AI', 'AI 生成'));
         meter.setAttribute('aria-valuemin', '0'); meter.setAttribute('aria-valuemax', '100');
         bar.append(group);
+        bar.append(modelSelect);
         if (shape) bar.append(shape);
-        bar.append(field, note, action, meter);
-        mounted = {bar, input, action, note, meter, fill, group, refs, ratio, size};
+        bar.append(field, note, action, meter, settingsPopover);
+        mounted = {bar, input, action, note, meter, fill, group, refs, ratio, size, modelSelect, settingsBtn, onDocClick};
         const grow = () => {
             input.style.height = '0px';
             input.style.height = (prompt.trim() ? Math.min(80, Math.max(32, input.scrollHeight + 2)) : 32) + 'px';
@@ -865,7 +1049,7 @@ export function createImageGeneration({client, renderer, t, getDoc, getSelection
         };
         grow(); update();
     }
-    return {mount, drawsSelection: () => mode === 'edit' && getDoc().layers.length > 0, unmount() { clearAttention(); promptRequired = false; mounted = null; },
+    return {mount, drawsSelection: () => mode === 'edit' && getDoc().layers.length > 0, unmount() { if (mounted?.onDocClick) document.removeEventListener('pointerdown', mounted.onDocClick); clearAttention(); promptRequired = false; mounted = null; },
         selected: () => session.check(), cancel: session.cancel,
         // The blank canvas a reloaded generation was started on, to be set again by the editor.
         resumedCanvas: resumed?.context?.mode === 'new'

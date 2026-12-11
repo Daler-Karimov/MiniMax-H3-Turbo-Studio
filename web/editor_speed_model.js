@@ -1,4 +1,4 @@
-import * as model from './editor_model.js';
+import * as model from './editor_model.js?v=20261210-v72';
 function operations() { return operations.value; }
 export function connectSpeedOperations(value) { operations.value = value; }
 

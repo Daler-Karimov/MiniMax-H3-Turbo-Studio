@@ -796,7 +796,7 @@ export function agentChat(t, api, {open, edit, shown = () => true, changed = () 
             dismissImage?.();
             dismissImage = imageViewer(t, api.apiURL(job.thumbnail), name.textContent, show, () => { show.disabled = true; });
         });
-        const cut = press('fv-chat-edit', t('Edit', '剪辑'), () => edit(job));
+        const cut = press('fv-chat-edit', t('Studio', '工作室'), () => edit(job));
         if (picture && job.thumbnail) { show.disabled = true; foot.append(show); }
         else if (!picture && job.work) foot.append(show, cut);
         info.append(head); if (foot.childElementCount) info.append(foot);

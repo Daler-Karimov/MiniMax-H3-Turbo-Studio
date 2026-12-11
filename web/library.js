@@ -5,6 +5,7 @@ import { videoUnavailableText } from './studio_extend.js';
 import { topDialog } from './dialog_keys.js';
 import { isNetworkTypeError, connectionLostText } from './browser_extension.js';
 import { issueButton } from './issue_button.js';
+import { broadcastStorageSync, subscribeStorageSync } from './storage_sync_client.js';
 
 const style = document.createElement('link');
 style.rel = 'stylesheet'; style.href = new URL('./library.css', import.meta.url).href; document.head.append(style);
@@ -268,7 +269,7 @@ export function openLibrary(t, {upscale = null, selectedWork = null, extend = nu
                     const isCurrent = () => !disposed && dialog.open && dialog.dataset.closing !== 'true' && topDialog() === dialog && selected === saved.video;
                     if (!isCurrent()) return;
                     player?.pause();
-                    const run = extend || (async (record, options) => (await import('./studio.js')).openExtendEditor(record, undefined, options));
+                    const run = extend || (async (record, options) => (await import('./studio.js?v=20261210-v72')).openExtendEditor(record, undefined, options));
                     try {
                         const editor = await run(saved, {isCurrent});
                         if (!editor && isCurrent()) throw new Error(t('Could not open the editor. Try again.', '无法打开剪辑，请重试。'));
@@ -278,6 +279,7 @@ export function openLibrary(t, {upscale = null, selectedWork = null, extend = nu
                     catch (error) { fault(notice, error.message, ['Continue video', '延长视频']); }
                 },
                 secondPass: row.preview && upscale ? () => secondPass(row) : null,
+                secondPassUnavailable: Boolean(row.preview && row.second_pass_available === false),
                 remove: () => remove(row)}));
             notice.textContent = '';
             for (const [file, card] of cards) card.setAttribute('aria-pressed', String(selecting ? picked.has(file) : file === selected));
@@ -336,7 +338,7 @@ export function openLibrary(t, {upscale = null, selectedWork = null, extend = nu
                 });
         }
         // Other views of the library (the studio's Recent videos) drop it too.
-        window.dispatchEvent(new CustomEvent('freevideo-library-deleted', {detail: {video: row.video}}));
+        window.dispatchEvent(new CustomEvent('freevideo-library-deleted', {detail: {video: row.video, id: row.id}}));
         if (disposed) return;
         rows.delete(row.video); cards.get(row.video)?.remove(); cards.delete(row.video);
         if (selected === row.video) {
@@ -438,12 +440,14 @@ export function openLibrary(t, {upscale = null, selectedWork = null, extend = nu
         if (confirming) {
             barLabel.textContent = t(`Delete ${count} ${count === 1 ? 'creation' : 'creations'}?${size == null ? '' : ` About ${gb(size)}.`}`, `删除 ${count} 个作品？${size == null ? '' : `共约 ${gb(size)}。`}`);
             barText.textContent = t('The videos and their files will be deleted.', '视频和相关文件都会删除。');
-            barDelete.textContent = deleting ? t('Deleting…', '正在删除…') : t('Delete', '删除');
+            const trashSvg = '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" style="vertical-align: -2px; margin-right: 6px;"><path d="M2 4h12M6 4V2h4v2M4 4l1 10h6l1-10M6.5 7v4M9.5 7v4"/></svg>';
+            barDelete.innerHTML = trashSvg + (deleting ? t('Deleting…', '正在删除…') : t('Delete', '删除'));
             barCancel.disabled = barDelete.disabled = deleting;
         } else {
             barLabel.textContent = count ? '' : t('Select creations to delete', '选择要删除的作品');
             barText.textContent = '';
-            barDelete.textContent = t(`Delete ${count}`, `删除 ${count} 个`) + about;
+            const trashSvg2 = '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" style="vertical-align: -2px; margin-right: 6px;"><path d="M2 4h12M6 4V2h4v2M4 4l1 10h6l1-10M6.5 7v4M9.5 7v4"/></svg>';
+            barDelete.innerHTML = trashSvg2 + t(`Delete ${count}`, `删除 ${count} 个`) + about;
             barDelete.disabled = deleting;
         }
         barLabel.hidden = !barLabel.textContent; barText.hidden = !barText.textContent;
@@ -545,7 +549,8 @@ export function openLibrary(t, {upscale = null, selectedWork = null, extend = nu
             for (const video of videos) {
                 if (removed.has(video) || !gone.has(idOf.get(video))) continue;
                 removed.add(video);
-                window.dispatchEvent(new CustomEvent('freevideo-library-deleted', {detail: {video}}));
+                broadcastStorageSync({action: 'deleted', video, id: idOf.get(video)});
+                window.dispatchEvent(new CustomEvent('freevideo-library-deleted', {detail: {video, id: idOf.get(video)}}));
                 if (disposed) continue;
                 rows.delete(video); cards.get(video)?.remove(); cards.delete(video);
             }
@@ -648,7 +653,9 @@ export function openLibrary(t, {upscale = null, selectedWork = null, extend = nu
         const image = el('img'); image.alt = ''; image.decoding = 'async';
         image.dataset.src = videoThumbnailURL(row);
         image.onerror = () => { image.hidden = true; };
-        picture.append(image, el('span', '✓', 'fv-library-check'));
+        const checkBadge = el('span', null, 'fv-library-check');
+        checkBadge.innerHTML = '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 8.5l3 3 6-7"/></svg>';
+        picture.append(image, checkBadge);
         if (row.preview) picture.append(el('span', t('First-pass preview', '一采预览'), 'fv-preview-badge'));
         // Made by an AI agent: say so, with the name the agent gave the shot.
         if (row.agent) {
@@ -701,8 +708,24 @@ export function openLibrary(t, {upscale = null, selectedWork = null, extend = nu
         if (!selected && !narrow.matches) select(rows.get(row.video), false);
     };
     window.addEventListener('freevideo-result', completed);
+    const stopSync = subscribeStorageSync(data => {
+        if (disposed) return;
+        if (data?.action === 'deleted') {
+            const video = data.video;
+            if (video && rows.has(video)) {
+                if (selected === video) { releasePlayer(); selected = null; frame.replaceChildren(); }
+                rows.delete(video); cards.get(video)?.remove(); cards.delete(video);
+                regroup();
+            } else {
+                load(false);
+            }
+        } else if (data?.action === 'created') {
+            load(false);
+        }
+    });
     dialog.addEventListener('cancel', event => { event.preventDefault(); if (selecting && !deleting) setSelecting(false); else closeDialog(dialog); });
     dialog.onclose = () => {
+        try { stopSync?.(); } catch (e) {}
         headerObserver.disconnect();
         disposed = true; abort.abort(); thumbnails.disconnect(); releasePlayer(); clearTimeout(undoTimer); clearTimeout(sizeTimer); clearTimeout(syncTimer);
         window.removeEventListener('freevideo-result', completed); window.removeEventListener('storage', undoChanged); window.removeEventListener('freevideo-library-undo', showUndo); window.removeEventListener('freevideo-library-deleted', deletedElsewhere); dialog.remove();

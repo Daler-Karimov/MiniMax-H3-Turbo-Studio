@@ -1,5 +1,5 @@
 // Audio edits and sample envelopes shared by the panel, tracks and preview.
-import * as model from './editor_model.js';
+import * as model from './editor_model.js?v=20261210-v72';
 const fail = code => { throw new model.EditError(code); };
 const all = record => record.tracks.flatMap(track => track.clips);
 export const trackOf = (record, id) => record.tracks.find(track => track.clips.some(clip => clip.id === id));

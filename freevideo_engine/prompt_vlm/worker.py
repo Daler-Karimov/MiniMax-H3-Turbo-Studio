@@ -358,8 +358,388 @@ def generate(torch, model, inputs, max_new_tokens, started, on_token):
     return output[0, prompt:], timing
 
 
+def find_gguf_in_folder(folder):
+    """Find a local GGUF model file in the folder or its parent/children."""
+    folder = Path(folder)
+    if folder.is_file() and folder.suffix.lower() == '.gguf':
+        if 'mmproj' not in folder.name.lower():
+            return folder
+    if folder.is_dir():
+        for p in folder.glob('*.gguf'):
+            if 'mmproj' in p.name.lower():
+                continue
+            if p.is_file() and p.stat().st_size > 100 * 1024 * 1024:
+                return p
+        for p in folder.glob('*/*.gguf'):
+            if 'mmproj' in p.name.lower():
+                continue
+            if p.is_file() and p.stat().st_size > 100 * 1024 * 1024:
+                return p
+    return None
+
+
+def find_llama_cli():
+    """Locate the llama-cli executable."""
+    root = Path(__file__).resolve().parents[2]
+    candidate = root / 'bin' / 'llama-b11969' / 'llama-cli.exe'
+    if candidate.is_file():
+        return candidate
+    for p in root.glob('bin/**/llama-cli.exe'):
+        if p.is_file():
+            return p
+    return 'llama-cli'
+
+
+def find_llama_completion():
+    """Locate the llama-completion executable (supports -no-cnv raw completion without chat double-wrapping)."""
+    root = Path(__file__).resolve().parents[2]
+    candidate = root / 'bin' / 'llama-b11969' / 'llama-completion.exe'
+    if candidate.is_file():
+        return candidate
+    for p in root.glob('bin/**/llama-completion.exe'):
+        if p.is_file():
+            return p
+    return None
+
+
+def find_llama_mtmd():
+    """Locate the multimodal llama-mtmd-cli executable."""
+    root = Path(__file__).resolve().parents[2]
+    candidate = root / 'bin' / 'llama-b11969' / 'llama-mtmd-cli.exe'
+    if candidate.is_file():
+        return candidate
+    for p in root.glob('bin/**/llama-mtmd-cli.exe'):
+        if p.is_file():
+            return p
+    return None
+
+
+def _model_signature(name):
+    """Extract coarse family and parameter-size tokens (e.g. 'qwen3', '8b') to avoid pairing mismatched mmproj files."""
+    import re
+    low = str(name or '').lower()
+    fam = None
+    for pat, label in (
+        (r'qwen\s*3(?:\.5)?', 'qwen3'),
+        (r'qwen\s*2\.5', 'qwen2.5'),
+        (r'qwen\s*2', 'qwen2'),
+        (r'gemma\s*3', 'gemma3'),
+        (r'gemma\s*2', 'gemma2'),
+        (r'mistral|pixtral', 'mistral'),
+        (r'internvl', 'internvl'),
+        (r'minicpm', 'minicpm'),
+        (r'llama\s*3', 'llama3'),
+    ):
+        if re.search(pat, low):
+            fam = label
+            break
+    size_m = re.search(r'(?:^|[-_\s.])(\d+(?:\.\d+)?b)(?:[-_\s.]|$)', low)
+    size = size_m.group(1) if size_m else None
+    return fam, size
+
+
+def find_mmproj_in_folder(folder):
+    """Find a matching multimodal projector (mmproj) GGUF in the folder or nearby directories."""
+    target = Path(folder)
+    gguf_name = target.name if target.is_file() else ''
+    gguf_fam, gguf_size = _model_signature(gguf_name)
+    dirs = [target] if target.is_dir() else [target.parent]
+    dirs += [dirs[0].parent, dirs[0] / 'models', Path('models/prompt-vlm')]
+    candidates = []
+    seen = set()
+    for d in dirs:
+        if d.is_dir():
+            for p in d.glob('*mmproj*.gguf'):
+                if p.is_file() and str(p) not in seen:
+                    seen.add(str(p))
+                    candidates.append(p)
+    if not candidates:
+        return None
+    compatible = []
+    for p in candidates:
+        p_fam, p_size = _model_signature(p.name)
+        if gguf_fam and p_fam and gguf_fam != p_fam:
+            continue
+        if gguf_size and p_size and gguf_size != p_size:
+            continue
+        # Score by longest common prefix with the model filename
+        prefix = 0
+        if gguf_name:
+            a, b = gguf_name.lower(), p.name.lower()
+            while prefix < min(len(a), len(b)) and a[prefix] == b[prefix]:
+                prefix += 1
+        same_dir = 1 if (not target.is_dir() and p.parent == target.parent) else 0
+        compatible.append((same_dir, prefix, p))
+    if not compatible:
+        return None
+    compatible.sort(key=lambda row: (row[0], row[1]), reverse=True)
+    return compatible[0][2]
+
+
+def _uses_chatml(gguf_path):
+    """Whether the GGUF model family natively uses <|im_start|> ChatML formatting."""
+    import re
+    name = Path(gguf_path).name.lower()
+    return bool(re.search(r'qwen|minicpm|internvl|deepseek|yi[-_]', name))
+
+
+def clean_gguf_output(raw):
+    """Strip llama.cpp banners, prompt echoes, assistant tokens, timings, and exit lines."""
+    import re
+    text = raw.replace('\r\n', '\n').replace('\r', '\n')
+    if '<|im_start|>assistant' in text:
+        text = text.split('<|im_start|>assistant')[-1]
+    elif '<start_of_turn>model' in text:
+        text = text.split('<start_of_turn>model')[-1]
+    elif '<|start_header_id|>assistant<|end_header_id|>' in text:
+        text = text.split('<|start_header_id|>assistant<|end_header_id|>')[-1]
+    elif '... (truncated)\n' in text:
+        text = text.split('... (truncated)\n')[-1]
+    else:
+        # Strip interactive llama-cli banner if present
+        if 'available commands:' in text:
+            after_banner = text.split('available commands:')[-1]
+            # Find the last structured heading after the banner/echo
+            matches = list(re.finditer(r'(?m)^[ \t]*(integrated_multimodal_description:|subject_definitions:|\[Shot 1\])', after_banner))
+            text = after_banner[matches[-1].start():] if matches else after_banner
+        else:
+            m = re.search(r'(?m)^[ \t]*(integrated_multimodal_description:|subject_definitions:|\[Shot 1\])', text)
+            if m:
+                text = text[m.start():]
+
+    for stop_tok in ('<|im_end|>', '<end_of_turn>', '<|eot_id|>', '</s>'):
+        if stop_tok in text:
+            text = text.split(stop_tok)[0]
+
+    # Strip reasoning tags if the model ever emits them
+    text = re.sub(r'<think>.*?</think>', '', text, flags=re.DOTALL | re.IGNORECASE)
+    # Strip llama-cli / llama-completion performance stats, timings, EOF markers, and exit banners
+    text = re.sub(r'\[end of text\]', '', text, flags=re.IGNORECASE)
+    text = re.sub(r'^\s*>\s*EOF by user\s*$', '', text, flags=re.IGNORECASE | re.MULTILINE)
+    text = re.sub(r'\[\s*Prompt:[^\]]*\]', '', text, flags=re.IGNORECASE)
+    text = re.sub(r'\[\s*Generation:[^\]]*\]', '', text, flags=re.IGNORECASE)
+    text = re.sub(r'\[\s*[^\]]*\bt/s\b[^\]]*\]', '', text, flags=re.IGNORECASE)
+    text = re.sub(r'^\s*Exiting\.\.\.*', '', text, flags=re.IGNORECASE | re.MULTILINE)
+    text = re.sub(r'\bExiting\.\.\.*', '', text, flags=re.IGNORECASE)
+    text = re.sub(r'\n{3,}', '\n\n', text)
+    return text.strip()
+
+
+def _run_text_gguf(gguf_path, sys_inst, u_text, *, max_tokens=1200, temp=0.3):
+    """Run text-only GGUF generation using UTF-8 temp files.
+    Uses raw ChatML completion for ChatML families (Qwen, MiniCPM, InternVL) and native
+    llama-cli chat templates (-sysf / -f / -st) for Gemma, Mistral, Llama, and other GGUF models."""
+    import subprocess
+    import tempfile
+    llama_comp = find_llama_completion() if _uses_chatml(gguf_path) else None
+    with tempfile.TemporaryDirectory(prefix='fv_prompt_') as td:
+        td_path = Path(td)
+        if llama_comp is not None:
+            prompt_file = td_path / 'prompt.txt'
+            prompt = (
+                f"<|im_start|>system\n{sys_inst}<|im_end|>\n"
+                f"<|im_start|>user\n{u_text}<|im_end|>\n"
+                f"<|im_start|>assistant\n"
+            )
+            prompt_file.write_text(prompt, encoding='utf-8')
+            cmd = [
+                str(llama_comp), '-m', str(gguf_path),
+                '-f', str(prompt_file), '-no-cnv',
+                '-c', '8192',
+                '-n', str(max_tokens), '-ngl', '99',
+                '--temp', str(temp),
+                '--simple-io', '--no-warmup', '--no-display-prompt', '--no-perf'
+            ]
+        else:
+            llama_cli = find_llama_cli()
+            sys_file = td_path / 'sys.txt'
+            usr_file = td_path / 'usr.txt'
+            sys_file.write_text(sys_inst, encoding='utf-8')
+            usr_file.write_text(u_text, encoding='utf-8')
+            cmd = [
+                str(llama_cli), '-m', str(gguf_path),
+                '-sysf', str(sys_file), '-f', str(usr_file),
+                '-c', '8192',
+                '-n', str(max_tokens), '--n-gpu-layers', '99',
+                '--temp', str(temp),
+                '--simple-io', '-st', '--no-warmup', '--no-display-prompt', '--no-perf'
+            ]
+        res = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=120)
+        return clean_gguf_output(res.stdout.decode('utf-8', errors='replace'))
+
+
+def _run_mtmd_gguf(gguf_path, mmproj, mtmd_cli, images, sys_inst, u_text, *, max_tokens=1200, temp=0.3):
+    """Run multimodal GGUF generation via llama-mtmd-cli using native chat template (-sys + UTF-8 -f)."""
+    import subprocess
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix='fv_mtmd_') as td:
+        usr_file = Path(td) / 'usr.txt'
+        usr_file.write_text(u_text, encoding='utf-8')
+        cmd = [
+            str(mtmd_cli), '-m', str(gguf_path),
+            '--mmproj', str(mmproj),
+            '--image', ','.join(images),
+            '--image-max-tokens', '512',
+            '-c', '8192',
+            '-sys', sys_inst,
+            '-f', str(usr_file),
+            '-n', str(max_tokens),
+            '-ngl', '99',
+            '--temp', str(temp),
+            '--no-warmup',
+            '--no-perf'
+        ]
+        res = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=120)
+        if res.returncode != 0:
+            return ''
+        return clean_gguf_output(res.stdout.decode('utf-8', errors='replace'))
+
+
+def run_gguf(gguf_path, value, stats):
+    """Run prompt enhancement using local llama.cpp binaries with full GPU acceleration."""
+    from .rules import (
+        instruction, user_text, label, validate_output, split_edit_instruction, split_cast_prefix, output_fields, REF_FIELDS,
+        split_instruction, split_user_text, validate_split,
+        ask_instruction, parse_json
+    )
+    mode = value.get('mode', 'rewrite')
+    stats.update(stage='imports', pid=os.getpid(), mode=mode,
+                 backend='llama.cpp', model=Path(gguf_path).name,
+                 persistent_model=False)
+    emit(phase='loading', diagnostics=dict(stats))
+
+    if mode == 'ask':
+        questions = value.get('questions', [])
+        system = ask_instruction(value)
+        answers = []
+        for index, q in enumerate(questions):
+            emit(phase='answering', diagnostics=dict(stats), answered=index, questions=len(questions))
+            q_text = q.get('text', '')
+            ans_text = _run_text_gguf(gguf_path, system, q_text, max_tokens=int(value.get('max_tokens', 512)), temp=0.2)
+            answer = dict(text=ans_text, tokens=len(ans_text.split()))
+            if value.get('format') == 'json':
+                try:
+                    answer['text'], answer['json'] = parse_json(ans_text)
+                except ValueError:
+                    answer['json'] = {}
+            answers.append(answer)
+        stats['stage'] = 'complete'
+        emit(phase='complete', answers=answers, diagnostics=dict(stats))
+        return
+
+    if mode == 'split':
+        emit(phase='splitting', diagnostics=dict(stats))
+        sys_inst = split_instruction(value)
+        u_text = split_user_text(value)
+        ans_text = _run_text_gguf(gguf_path, sys_inst, u_text, max_tokens=1200, temp=0.2)
+        parts = validate_split(ans_text, value, strict=False)
+        stats['stage'] = 'complete'
+        emit(phase='complete', parts=parts, diagnostics=dict(stats))
+        return
+
+    # mode == 'rewrite' (default)
+    emit(phase='rewriting', diagnostics=dict(stats))
+    sys_inst = instruction(value)
+    media = value.get('media', [])
+    images = []
+    mtmd_content = []
+    text_content = []
+    def _media_role_tag(lbl, role):
+        if role == 'reference':
+            return f"{lbl} (appearance/identity reference ONLY — match subject appearance and visual style; follow the user's text for pose, expressions, and limb placement, NOT the static pose in this picture)"
+        if role == 'first':
+            return "Opening keyframe (0.00s — visual starting frame ONLY; match its appearance, setting, and style, and immediately animate any user-requested pose, limb, or expression changes from the start of [Shot 1]; do NOT emit a <Picture N> boilerplate prefix)"
+        if role == 'last':
+            return "Ending keyframe (target final frame — build naturally toward this framing/state while keeping requested actions and style; do NOT emit a <Picture N> boilerplate prefix)"
+        return f"{lbl} ({role})"
+
+    cont_frame = value.get('continuation_frame')
+    if cont_frame and os.path.exists(cont_frame):
+        images.append(cont_frame)
+        mtmd_content.append(
+            "Previous clip ending frame (visual continuity context ONLY — use for camera angle, lighting, setting, and brief frame-0 handoff; "
+            "any pose, limb, expression, or action changes requested by the user take priority from the start of [Shot 1]; do NOT output a <Picture N> tag for it):\n<__media__>"
+        )
+    for row in media:
+        tag = _media_role_tag(label(row), row.get('role', 'reference'))
+        text_content.append(tag)
+        if 'path' in row and os.path.exists(row['path']):
+            images.append(row['path'])
+            mtmd_content.append(f"{tag}\n<__media__>")
+        else:
+            mtmd_content.append(tag)
+    u_body = user_text(value)
+    mtmd_content.append(u_body)
+    text_content.append(u_body)
+
+    mmproj = find_mmproj_in_folder(gguf_path)
+    mtmd_cli = find_llama_mtmd()
+    stats['mmproj'] = Path(mmproj).name if mmproj else None
+    stats['vision_requested'] = bool(images)
+    stats['vision_used'] = False
+    _, body_text = split_cast_prefix(value.get('text', ''))
+    existing_draft, edit_request = split_edit_instruction(body_text)
+    base_temp = 0.2 if (existing_draft and edit_request) else 0.3
+
+    def _run_once(u_mtmd, u_txt, temp=0.3):
+        out = ""
+        if images and mmproj and mtmd_cli:
+            out = _run_mtmd_gguf(gguf_path, mmproj, mtmd_cli, images, sys_inst, u_mtmd, max_tokens=1200, temp=temp)
+            if out:
+                stats['vision_used'] = True
+            else:
+                stats['vision_fallback'] = 'mtmd_failed'
+        elif images and not mmproj:
+            stats['vision_fallback'] = 'mmproj_missing_or_mismatched'
+        if not out:
+            out = _run_text_gguf(gguf_path, sys_inst, u_txt, max_tokens=1200, temp=temp)
+        return out
+
+    gen_text = _run_once('\n'.join(mtmd_content), '\n'.join(text_content), temp=base_temp)
+
+    # Guard against verbatim-copying an outdated prompt when explicit edit instructions were given
+    if existing_draft and edit_request and gen_text:
+        import difflib
+        import re as _re
+        def _extract_body(s):
+            m = _re.search(r'(?ms)^[ \t]*(?:detailed_description|integrated_multimodal_description)[ \t]*:(.*?)(?=^[ \t]*overall_soundscape[ \t]*:|\Z)', s)
+            body = m.group(1) if m else s
+            body = _re.sub(r'\[Shot \d+\]\s*', '', body)
+            return _re.sub(r'\s+', ' ', body).strip().lower()
+        old_body = _extract_body(existing_draft)
+        new_body = _extract_body(gen_text)
+        if old_body and new_body and difflib.SequenceMatcher(None, old_body, new_body).ratio() > 0.72:
+            target_sections = (
+                "subject_definitions, summary, retention_analysis, detailed_description, and overall_soundscape"
+                if output_fields(value) == REF_FIELDS
+                else "integrated_multimodal_description and overall_soundscape"
+            )
+            retry_note = (
+                f"\n\nCRITICAL CORRECTION: Your previous draft copied too much of the outdated scene description "
+                f"and IGNORED the user's edit request! You MUST completely rewrite {target_sections} "
+                f"NOW to explicitly apply EVERY requested change:\n"
+                f"{edit_request}\n"
+                f"Remove every outdated action, pose, or sound from the old draft that conflicts with the edit request, "
+                f"while keeping the non-conflicting LoRA trigger words, camera continuity directives, and visual style."
+            )
+            retried = _run_once('\n'.join(mtmd_content) + retry_note, '\n'.join(text_content) + retry_note, temp=0.5)
+            if retried:
+                gen_text = retried
+
+    try:
+        rewritten = validate_output(gen_text, value)
+    except Exception:
+        rewritten = gen_text
+
+    stats['stage'] = 'complete'
+    emit(phase='complete', text=rewritten, diagnostics=dict(stats))
+
+
 def run(folder, value, *, stats=None):
     stats = {} if stats is None else stats
+    gguf_path = find_gguf_in_folder(folder)
+    if gguf_path is not None:
+        return run_gguf(gguf_path, value, stats)
     if value.get('mode') == 'ask':
         return ask(folder, value, stats)
     if value.get('mode') == 'split':
@@ -390,8 +770,27 @@ def rewrite(folder, value, stats):
     processor = AutoProcessor.from_pretrained(folder, local_files_only=True, trust_remote_code=False)
     messages = [{'role': 'system', 'content': instruction(value)}]
     content = []
+    cont_frame = value.get('continuation_frame')
+    if cont_frame and os.path.exists(cont_frame):
+        content.extend([
+            {'type': 'text', 'text': (
+                "Previous clip ending frame (visual continuity context ONLY — use for camera angle, lighting, setting, and brief frame-0 handoff; "
+                "any pose, limb, expression, or action changes requested by the user take priority from the start of [Shot 1]; do NOT output a <Picture N> tag for it):"
+            )},
+            {'type': 'image', 'image': open_image(cont_frame)},
+        ])
     for row in value['media']:
-        content.extend([{'type': 'text', 'text': f'{label(row)} ({row["role"]})'},
+        role = row['role']
+        tag = (
+            f"{label(row)} (appearance/identity reference ONLY — match subject appearance and visual style; follow the user's text for pose, expressions, and limb placement, NOT the static pose in this picture)"
+            if role == 'reference'
+            else "Opening keyframe (0.00s — visual starting frame ONLY; match its appearance, setting, and style, and immediately animate any user-requested pose, limb, or expression changes from the start of [Shot 1]; do NOT emit a <Picture N> boilerplate prefix)"
+            if role == 'first'
+            else "Ending keyframe (target final frame — build naturally toward this framing/state while keeping requested actions and style; do NOT emit a <Picture N> boilerplate prefix)"
+            if role == 'last'
+            else f'{label(row)} ({role})'
+        )
+        content.extend([{'type': 'text', 'text': tag},
                         {'type': 'image', 'image': open_image(row['path'])}])
     content.append({'type': 'text', 'text': user_text(value)})
     messages.append({'role': 'user', 'content': content})
@@ -628,11 +1027,10 @@ def main():
     try:
         if prestarting:
             started = time.monotonic()
-            torch, _ = import_dependencies()
-            # This is the only CUDA query allowed before a request; it neither
-            # opens the driver nor initializes a context.
-            if torch.cuda.is_initialized():
-                raise RuntimeError('Prestart imports initialized CUDA')
+            if not find_gguf_in_folder(sys.argv[1]):
+                torch, _ = import_dependencies()
+                if torch.cuda.is_initialized():
+                    raise RuntimeError('Prestart imports initialized CUDA')
             imported = time.monotonic() - started
             ready_epoch = time.time()
             emit(phase='ready', import_seconds=imported, pid=os.getpid(), cuda_initialized=False)

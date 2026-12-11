@@ -162,7 +162,7 @@ export async function openSetup() {
     const blocked = note(""); blocked.classList.add("fv-setup-why"); blocked.setAttribute("aria-live", "polite"); blocked.hidden = true;
     installation.append(blocked);
     const guideReplay = createGuideReplayEntry({dialog, cn, openWorkspace: async () => {
-        const {openCreativeWorkspace} = await import('./view_navigation.js');
+        const {openCreativeWorkspace} = await import('./view_navigation.js?v=20261210-v72');
         return openCreativeWorkspace();
     }});
     dialog.append(heading, installation, downloads, advanced, guideReplay);

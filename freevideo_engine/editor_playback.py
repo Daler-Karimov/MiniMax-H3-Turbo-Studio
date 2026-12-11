@@ -234,7 +234,9 @@ def prepare(root, record, cancelled=None):
             return resolved[key]
 
         with closing(export._LeadStore(folder)) as leads, av.logging.Capture(local=True):
-            for track in record['tracks'][1:]:
+            for track in record['tracks']:
+                if track.get('kind') != 'audio':
+                    continue
                 try:
                     planned = export._audio_chains(track['clips'], resolve, cancelled, leads)
                 except (export.ExportError, OSError, ValueError, av.FFmpegError):

@@ -6,7 +6,7 @@ Agent graph construction and chain creation already run on worker threads.
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import tempfile
 import threading
@@ -14,7 +14,6 @@ import threading
 from .comfy_assets import resolve_loras
 from .launcher_settings import Store
 from .long_paths import io_path
-from .model_repair import valid_name
 from .paths import data_root
 
 MAX_WORDS = 300
@@ -58,16 +57,46 @@ def _write(path, value):
 
 
 def _valid_name(name):
-    return (valid_name(name) and '..' not in name
-            and not any(c in name for c in (':', '\x00', '\r', '\n'))
-            and name.lower().endswith('.safetensors'))
+    if not isinstance(name, str) or not name or not name.lower().endswith('.safetensors'):
+        return False
+    if any(c in name for c in (':', '\x00', '\r', '\n')):
+        return False
+    if PureWindowsPath(name).drive:
+        return False
+    normalized = name.replace('\\', '/')
+    if normalized.startswith('/') or normalized.endswith('/') or '//' in normalized:
+        return False
+    parts = normalized.split('/')
+    if any(part in ('', '.', '..') for part in parts):
+        return False
+    return not PurePosixPath(normalized).is_absolute()
 
 
 def resolve_name(name, folders=None):
     if not _valid_name(name):
-        raise ValueError('Select an existing LoRA filename without path separators or ..')
+        raise ValueError('Select an existing LoRA file inside your ComfyUI loras folder')
+    normalized = name.replace('\\', '/')
     if folders is None:
-        import folder_paths as folders
+        try:
+            import folder_paths as folders
+        except ImportError:
+            project_root = Path(__file__).resolve().parent.parent
+            roots = [
+                project_root / 'SwarmUI' / 'dlbackend' / 'comfy' / 'ComfyUI' / 'models' / 'loras',
+                project_root / 'ComfyUI' / 'models' / 'loras',
+                project_root / 'models' / 'loras',
+                Path(data_root()) / 'models' / 'loras',
+            ]
+            rel = PurePosixPath(normalized)
+            for root in roots:
+                try:
+                    resolved_root = root.resolve()
+                    candidate = (resolved_root / rel).resolve()
+                    if candidate.is_relative_to(resolved_root) and candidate.is_file():
+                        return io_path(candidate)
+                except OSError:
+                    continue
+            raise ValueError(f'Select an existing LoRA file: {name}')
     # Reuse the stack's library membership and safetensors validation.
     rows = resolve_loras(json.dumps([dict(name=name)]), folders.get_filename_list('loras'),
                          lambda n: folders.get_full_path_or_raise('loras', n))
@@ -130,7 +159,21 @@ def get_trigger(name, *, folders=None):
         if row is not None and row['name'] != name:
             row['name'] = name
             _write(directory / TRIGGERS_FILE, dict(version=1, triggers=rows))
-        return dict(name=name, words=row['words'] if row else '', source='user' if row else '')
+        if row and row.get('words'):
+            return dict(name=name, words=row['words'], source='user')
+
+        # Auto-detect trigger words from Civitai API cache or safetensors metadata
+        try:
+            from .lora_civitai import get_lora_info
+            info = get_lora_info(name, folders=folders)
+            trigs = info.get('trained_words') or []
+            if trigs:
+                auto_words = ', '.join(trigs[:3]) if isinstance(trigs, list) else str(trigs)
+                return dict(name=name, words=auto_words, source=info.get('source', 'civitai'))
+        except Exception:
+            pass
+
+        return dict(name=name, words='', source='')
 
 
 def set_trigger(name, words, *, folders=None):
@@ -153,10 +196,8 @@ def set_trigger(name, words, *, folders=None):
 
 
 def get_trigger_words(name, *, folders=None):
-    # No saved triggers means no model-file reads when listing or submitting LoRAs.
-    # Subfolder names admitted by existing workflows cannot have an API entry.
     with _LOCK:
-        if not _valid_name(name) or not _entries(settings_directory()):
+        if not _valid_name(name):
             return ''
         return get_trigger(name, folders=folders)['words']
 
@@ -174,7 +215,15 @@ def _written(prompt, words):
 def prepend_words(prompt, words):
     if not words or _written(prompt, words):
         return prompt
-    return words + ', ' + prompt if prompt else words
+    if not prompt:
+        return words
+    m = re.search(r'(?m)^([ \t]*(?:integrated_multimodal_description|detailed_description)[ \t]*:[ \t]*(?:\[Shot \d+\][ \t]*)?)', prompt, re.IGNORECASE)
+    if m:
+        before = prompt[:m.start()]
+        head = m.group(1)
+        tail = prompt[m.end():]
+        return f'{before}{head}{words}, {tail}' if tail else f'{before}{head}{words}'
+    return words + ', ' + prompt
 
 
 def apply_triggers(prompt, loras, *, folders=None):
@@ -189,7 +238,10 @@ def list_triggers(folders):
     found = {}
     for name in sorted(folders.get_filename_list('loras')):
         if name.lower().endswith('.safetensors'):
-            words = get_trigger_words(name, folders=folders)
+            try:
+                words = get_trigger_words(name, folders=folders)
+            except (OSError, ValueError):
+                continue
             if words:
                 found[name] = words
     return found

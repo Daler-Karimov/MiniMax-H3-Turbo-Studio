@@ -154,10 +154,12 @@ class FreeVideoGenerate(io.ComfyNode):
         try:
             options = request_options(continue_from, node_frames(frames))
             if options.get('continue_from'):
-                # A continued part turns on two passes, skips the preview and takes keyframes as pictures (execute).
-                two_pass, preview = True, False
+                # A continued part turns on two passes and takes keyframes as pictures (execute).
+                two_pass = True
+                if refine_from:
+                    preview = False
                 base_steps, refine_steps = part_steps(base_steps, refine_steps, step_cache)[:2]
-                options.update(two_pass=True, preview=False, refine_from=refine_from or None,
+                options.update(two_pass=True, preview=bool(preview), refine_from=refine_from or None,
                                media=dict(first=False, last=False, conditioning_info=False))
             comfy_bridge.validate_request(text, width, height, seconds, seed, **options)
             if not refine_from:
@@ -193,6 +195,17 @@ class FreeVideoGenerate(io.ComfyNode):
         node_id = cls.hidden.unique_id
         chain = block_context(PromptServer.instance, node_id)
         options = request_options(continue_from, node_frames(frames))
+        if not isinstance(text, str) or not text.strip():
+            if first and last:
+                text = 'seamless smooth transition between scenes'
+            elif first:
+                text = 'smooth cinematic scene continuing from the start frame'
+            elif last:
+                text = 'smooth cinematic scene leading into the end frame'
+            elif options.get('continue_from'):
+                text = 'smooth seamless continuation of the video'
+            else:
+                text = 'smooth cinematic video scene, high quality'
         notes = []
         if options.get('continue_from') or chain is not None and chain.get('count', 1) > 1:
             base_steps, refine_steps, step_cache, note = part_steps(base_steps, refine_steps, step_cache)
@@ -202,9 +215,9 @@ class FreeVideoGenerate(io.ComfyNode):
         if options.get('continue_from') and not two_pass:
             two_pass = True
             notes.append('Continuing a video needs "Two-pass acceleration", so it is on for this part.')
-        if options.get('continue_from') and preview:
+        if chain is not None and chain.get('count', 1) > 1 and preview:
             preview = False
-            notes.append('A continued part is made in full, without stopping at the preview.')
+            notes.append('Multi-part videos are made in full, without stopping at the preview.')
         from .two_pass import validate_steps
         if not refine_from:
             validate_steps(base_steps, refine_steps, two_pass)
@@ -343,10 +356,15 @@ class FreeVideoGenerate(io.ComfyNode):
             measured = json.loads(report)
             from .comfy_assets import output_summary, saved_video
             preview = ui.PreviewVideo([saved_video(output, output_root)]).as_dict()
-            preview['freevideo_summary'] = [output_summary(measured, relative)]
+            preview['freevideo_summary'] = [output_summary(measured, relative, video_path=output)]
             if 'continuation' in preview['freevideo_summary'][0] and options.get('frames'):
                 preview['freevideo_summary'][0]['continuation']['requested_frames'] = options['frames']
             preview['freevideo_summary'][0]['result_cache_hit'] = result_reused[0]
+            try:
+                from .storage_sync import sync_new_video
+                sync_new_video(output, output_root)
+            except Exception as sync_err:
+                logging.warning('[FreeVideo] Sync new video error: %s', sync_err)
         except BaseException as error:
             from .resident_process import OWNER
             OWNER.finished()

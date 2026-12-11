@@ -718,8 +718,14 @@ def complete_observation(metrics, canvas, output, artifacts, telemetry):
         if len(video) != 1 or len(audio) != 1:
             raise ValueError('The completed MP4 must contain video and audio.')
         stream = video[0]
-        # A request rendered at a larger size is saved at the size asked for.
-        shown = metrics.get('output_size') or canvas
+        # A request rendered at a larger size is saved at the size asked for;
+        # a preview with alignment padding trims the MP4 to the visible crop box.
+        from .two_pass import preview_crop_box
+        expected_preview_crop = (preview_crop_box(metrics.get('sampling_plan'))
+                                 if preview and not metrics.get('output_size') else None)
+        if preview and metrics.get('preview_crop') and metrics.get('preview_crop') != expected_preview_crop:
+            raise ValueError('MP4 preview crop does not match the sampling plan.')
+        shown = metrics.get('output_size') or metrics.get('preview_crop') or canvas
         if ((stream.width, stream.height, stream.frames) != (shown['width'],shown['height'],output_frames)
                 or float(stream.average_rate) != canvas['fps'] or audio[0].codec_context.channels != 2):
             raise ValueError('MP4 metadata does not match the requested output.')

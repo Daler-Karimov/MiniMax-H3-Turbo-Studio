@@ -108,10 +108,10 @@ def validate_route(*, task='t2va', two_pass=True, preview=False, refine_from=Non
         valid_task = valid_reference and task in (('ref2va', 'ref2va_av') if anchor else ('t2va', 'ref2va', 'ref2va_audio'))
     if not supported()[0] or backend not in (None, 'cuda', 'mps'):
         raise ValueError(UNSUPPORTED_DEVICE)
-    if refine_from:
-        raise ValueError(UNSUPPORTED_REFINE)
-    if not two_pass or preview:
+    if not two_pass:
         raise ValueError(UNSUPPORTED_PASSES)
+    if preview and refine_from:
+        raise ValueError(UNSUPPORTED_REFINE)
     # Keyframes reach a continued part as pictures (comfy_media.continued); here they are a request error.
     if (not valid_task or any(media.get(key) for key in ('first', 'last', 'conditioning_info'))
             or (references and not valid_reference)):
@@ -244,6 +244,8 @@ def chain_first_frame_picture(request, video_path=None):
 
 def _chain_first_frame(request, video_path):
     metadata = _snapshot_value(request)['metadata']
+    if metadata.get('context') == 'encoded':
+        return None
     if metadata.get('first_frame') is not None:
         unpack_first_frame(metadata['first_frame'])
         return metadata['first_frame']
@@ -335,6 +337,8 @@ def chain_first_sound(request, video_path=None):
     """Carry the opening sound unchanged; only the first part may supply it from its own file."""
     try:
         metadata = _snapshot_value(request)['metadata']
+        if metadata.get('context') == 'encoded':
+            return None
         if metadata.get('first_sound') is not None:
             unpack_first_sound(metadata['first_sound'])
             return metadata['first_sound']

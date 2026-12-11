@@ -145,14 +145,254 @@ class Service:
     def busy(self):
         return self._busy or self.segmenting
 
+    def installed_models(self):
+        import urllib.request
+        models = []
+        seen = set()
+
+        # Query SwarmUI if running
+        try:
+            req = urllib.request.Request(
+                'http://127.0.0.1:7801/API/GetNewSession',
+                data=b'{}',
+                headers={'Content-Type': 'application/json'}
+            )
+            with urllib.request.urlopen(req, timeout=1.5) as resp:
+                session_id = json.loads(resp.read().decode('utf-8')).get('session_id')
+            if session_id:
+                req2 = urllib.request.Request(
+                    'http://127.0.0.1:7801/API/ListModels',
+                    data=json.dumps({'session_id': session_id, 'path': '', 'depth': 5}).encode('utf-8'),
+                    headers={'Content-Type': 'application/json'}
+                )
+                with urllib.request.urlopen(req2, timeout=2.0) as resp:
+                    data = json.loads(resp.read().decode('utf-8'))
+                    for item in data.get('files', []):
+                        name = item.get('name')
+                        if name and name not in seen:
+                            seen.add(name)
+                            is_turbo = any(k in name.lower() for k in ('turbo', 'distill', 'lightning', 'fast'))
+                            title = item.get('title') or name
+                            models.append({
+                                'id': name,
+                                'name': name,
+                                'title': title,
+                                'class': item.get('class') or 'Model',
+                                'default_steps': 8 if is_turbo else 20,
+                                'default_cfg': 1.0 if is_turbo else 7.0,
+                                'is_turbo': is_turbo
+                            })
+        except Exception:
+            pass
+
+        # Scan models directory on disk (diffusion_models, checkpoints, unet)
+        base_dir = Path('models')
+        for folder, mclass in [('diffusion_models', 'Diffusion Model'), ('checkpoints', 'Checkpoint'), ('unet', 'UNet')]:
+            p = base_dir / folder
+            if p.is_dir():
+                for f in p.rglob('*'):
+                    if f.is_file() and f.suffix.lower() in ('.gguf', '.safetensors', '.ckpt', '.pt'):
+                        name = str(f.relative_to(p)).replace('\\', '/')
+                        if name not in seen:
+                            seen.add(name)
+                            is_turbo = any(k in name.lower() for k in ('turbo', 'distill', 'lightning', 'fast'))
+                            title = f.stem.replace('_', ' ')
+                            models.append({
+                                'id': name,
+                                'name': name,
+                                'title': title,
+                                'class': mclass,
+                                'default_steps': 8 if is_turbo else 20,
+                                'default_cfg': 1.0 if is_turbo else 7.0,
+                                'is_turbo': is_turbo
+                            })
+        return models
+
+    def _get_swarm_session(self):
+        import urllib.request
+        try:
+            req = urllib.request.Request(
+                'http://127.0.0.1:7801/API/GetNewSession',
+                data=b'{}',
+                headers={'Content-Type': 'application/json'}
+            )
+            with urllib.request.urlopen(req, timeout=2.0) as resp:
+                return json.loads(resp.read().decode('utf-8')).get('session_id')
+        except Exception:
+            return None
+
+    def _interrupt_swarm(self, session_id=None):
+        import urllib.request
+        try:
+            sess = session_id or self._get_swarm_session()
+            if sess:
+                req = urllib.request.Request(
+                    'http://127.0.0.1:7801/API/InterruptAll',
+                    data=json.dumps({'session_id': sess}).encode('utf-8'),
+                    headers={'Content-Type': 'application/json'}
+                )
+                with urllib.request.urlopen(req, timeout=3):
+                    pass
+        except Exception:
+            pass
+
+    def _free_swarm_vram(self):
+        import urllib.request
+        try:
+            sess = self._get_swarm_session()
+            if sess:
+                req = urllib.request.Request(
+                    'http://127.0.0.1:7801/API/FreeBackendMemory',
+                    data=json.dumps({'session_id': sess, 'system_ram': False}).encode('utf-8'),
+                    headers={'Content-Type': 'application/json'}
+                )
+                with urllib.request.urlopen(req, timeout=3):
+                    pass
+        except Exception:
+            pass
+
+    def _run_swarm_job(self, key, req, context):
+        import urllib.request
+        try:
+            with self.mutex:
+                self.state = dict(phase='progress', stage='load', fraction=0.08, job=key)
+            session_id = self._get_swarm_session()
+            if not session_id:
+                raise RuntimeError("Could not connect to SwarmUI backend at http://127.0.0.1:7801")
+
+            model_name = req.get('model')
+            if not model_name:
+                models = self.installed_models()
+                if not models:
+                    raise RuntimeError("No image generation models installed in SwarmUI")
+                model_name = models[0]['name']
+
+            payload = {
+                'session_id': session_id,
+                'images': 1,
+                'prompt': req.get('prompt', ''),
+                'negativeprompt': req.get('negative_prompt', ''),
+                'model': model_name,
+                'steps': req.get('steps', 8),
+                'cfgscale': req.get('cfg_scale', 1.0),
+                'width': req.get('width', 1024),
+                'height': req.get('height', 1024),
+                'seed': req.get('seed') if (req.get('seed') is not None and req.get('seed') >= 0) else -1,
+            }
+            if req.get('sampler'):
+                payload['sampler'] = req['sampler']
+            if req.get('scheduler'):
+                payload['scheduler'] = req['scheduler']
+
+            if req.get('images'):
+                import base64
+                with open(req['images'][0], 'rb') as f:
+                    b64 = base64.b64encode(f.read()).decode('utf-8')
+                    payload['initimage'] = f'data:image/png;base64,{b64}'
+                    payload['initimagecreativity'] = 0.6
+            if req.get('mask'):
+                import base64
+                with open(req['mask'], 'rb') as f:
+                    b64 = base64.b64encode(f.read()).decode('utf-8')
+                    payload['maskimage'] = f'data:image/png;base64,{b64}'
+
+            with self.mutex:
+                self.state = dict(phase='progress', stage='denoise', fraction=0.2, job=key)
+
+            gen_done = threading.Event()
+            gen_result = [None]
+            gen_error = [None]
+
+            def do_call():
+                try:
+                    http_req = urllib.request.Request(
+                        'http://127.0.0.1:7801/API/GenerateText2Image',
+                        data=json.dumps(payload).encode('utf-8'),
+                        headers={'Content-Type': 'application/json'}
+                    )
+                    with urllib.request.urlopen(http_req, timeout=600) as resp:
+                        gen_result[0] = json.loads(resp.read().decode('utf-8'))
+                except Exception as ex:
+                    gen_error[0] = ex
+                finally:
+                    gen_done.set()
+
+            call_thread = threading.Thread(target=do_call, daemon=True)
+            call_thread.start()
+
+            start_t = time.monotonic()
+            expected_sec = max(6.0, float(payload['steps']) * 2.0)
+            while not gen_done.wait(timeout=0.5):
+                if self.stop.is_set():
+                    self._interrupt_swarm(session_id)
+                    with self.mutex:
+                        self.state = dict(phase='cancelled', job=key)
+                        self.remember(key, self.state)
+                        self._busy = False
+                    return
+                elapsed = time.monotonic() - start_t
+                frac = min(0.95, 0.2 + 0.75 * (elapsed / expected_sec))
+                with self.mutex:
+                    self.state = dict(phase='progress', stage='denoise', fraction=round(frac, 2), job=key)
+
+            if gen_error[0]:
+                raise gen_error[0]
+
+            res = gen_result[0]
+            if not res or 'images' not in res or not res['images']:
+                err_msg = res.get('error', 'No images returned from SwarmUI') if isinstance(res, dict) else 'Generation failed'
+                raise RuntimeError(err_msg)
+
+            item = res['images'][0]
+            img_ref = item.get('image') if isinstance(item, dict) else str(item)
+            dest_path = req['path']
+            if img_ref.startswith('data:'):
+                import base64
+                _, data = img_ref.split(',', 1)
+                with open(dest_path, 'wb') as f:
+                    f.write(base64.b64decode(data))
+            else:
+                import urllib.parse
+                clean_ref = img_ref.lstrip('/')
+                engine_root, _ = self.installation()
+                disk_path = Path(engine_root) / 'SwarmUI/Output' / clean_ref.replace('View/', '')
+                if disk_path.is_file():
+                    import shutil
+                    shutil.copyfile(disk_path, dest_path)
+                else:
+                    url = f'http://127.0.0.1:7801/{urllib.parse.quote(clean_ref)}'
+                    with urllib.request.urlopen(url, timeout=30) as r:
+                        with open(dest_path, 'wb') as f:
+                            f.write(r.read())
+
+            file_leaf = Path(dest_path).name
+            final_state = dict(phase='complete', stage='complete', fraction=1.0, job=key,
+                               path=dest_path, file='freevideo-image/' + file_leaf)
+            with self.mutex:
+                self.state = final_state
+                self.remember(key, final_state)
+                self._busy = False
+        except Exception as e:
+            with self.mutex:
+                fail_state = dict(phase='failed', stage='start', fraction=0.0, job=key,
+                                  error='generation_failed', detail=str(e))
+                self.state = fail_state
+                self.remember(key, fail_state)
+                self._busy = False
+        finally:
+            self._free_swarm_vram()
+
     def info(self):
         engine_root, machine = self.installation()
         spec = image_pack.catalog()
-        ready = image_pack.ready(machine['model_root'])
-        return dict(ready=ready, model=spec['repo'],
+        models = self.installed_models()
+        qwen_ready = image_pack.ready(machine['model_root'])
+        ready = bool(models) or qwen_ready
+        return dict(ready=ready, model=models[0]['name'] if models else spec['repo'],
+                    models=models,
                     checking=not ready and image_pack.checking(machine['model_root']),
                     downloading=not ready and image_pack.downloading(machine['model_root'], engine_root),
-                    bytes=sum(row['bytes'] for row in spec['groups']['image']), busy=self.busy(),
+                    bytes=0 if ready else sum(row['bytes'] for row in spec['groups']['image']), busy=self.busy(),
                     max_images=MAX_IMAGES, sizes=self.size_tiers(machine), install=self.pack_state(ready),
                     segment=dict(ready=image_pack.ready(machine['model_root'], group='segment'),
                                  max_points=16, device='cpu',
@@ -491,8 +731,34 @@ class Service:
         cast_view = value.get('cast_view')
         if cast_view is not None and (cast_view != 'back' or len(paths) != 1 or mask_path is not None):
             raise ValueError('invalid_request')
-        return dict(prompt=prompt, width=dimensions[0] // 32 * 32, height=dimensions[1] // 32 * 32,
-                    steps=8, seed=seed, images=paths, **(dict(mask=mask_path) if mask_path else {}),
+        model = value.get('model')
+        negative_prompt = value.get('negative_prompt', '')
+        if not isinstance(negative_prompt, str):
+            negative_prompt = ''
+        steps = value.get('steps')
+        if steps is not None:
+            try:
+                steps = max(1, min(100, int(steps)))
+            except (ValueError, TypeError):
+                steps = 8
+        else:
+            steps = 8
+        cfg_scale = value.get('cfg_scale')
+        if cfg_scale is not None:
+            try:
+                cfg_scale = max(0.0, min(30.0, float(cfg_scale)))
+            except (ValueError, TypeError):
+                cfg_scale = 1.0
+        else:
+            cfg_scale = 1.0
+        sampler = value.get('sampler')
+        scheduler = value.get('scheduler')
+
+        return dict(prompt=prompt, negative_prompt=negative_prompt,
+                    model=model, steps=steps, cfg_scale=cfg_scale,
+                    sampler=sampler, scheduler=scheduler,
+                    width=dimensions[0] // 32 * 32, height=dimensions[1] // 32 * 32,
+                    seed=seed, images=paths, **(dict(mask=mask_path) if mask_path else {}),
                     **(dict(cast_view='back') if cast_view == 'back' else {}), path=self.output_path(named=True))
 
     def start(self, action, value):
@@ -511,6 +777,30 @@ class Service:
                 context.set_machine(self.last_machine)
                 raise FailureError(self.failed('busy_video', context, video_busy=True))
             video = self.video_busy()
+            if video:
+                context.set_machine(self.last_machine)
+                raise FailureError(self.failed('busy_video', context, video_busy=True))
+
+            models = self.installed_models()
+            model_req = value.get('model') if isinstance(value, dict) else None
+            _, machine = self.installation()
+            qwen_ready = image_pack.ready(machine['model_root'])
+            is_qwen = (model_req == 'qwen-image-2.1-turbo' or not models) and qwen_ready
+            if not is_qwen and (model_req or models):
+                key = secrets.token_urlsafe(24)
+                prepared = self.request(value)
+                if not prepared.get('model') and models:
+                    prepared['model'] = models[0]['name']
+                self.key = key
+                self.stop.clear()
+                self._busy = True
+                self.state = dict(phase='starting', stage='start', fraction=0.0, job=key)
+                self.context = context
+                thread = threading.Thread(target=self._run_swarm_job, args=(key, prepared, context),
+                                          name='freevideo-swarm-gen', daemon=True)
+                thread.start()
+                return dict(job=key)
+
             waiting = (video or self.busy() or self.thread is not None
                        and self.thread.is_alive() and self.session_stop.is_set())
             raw = deepcopy(value)
@@ -782,14 +1072,17 @@ class Service:
 
     def cancel(self, key):
         with self.mutex:
-            row = self.status(key)
-            if row['phase'] == 'queued':
+            self.stop.set()
+            self._interrupt_swarm()
+            try:
+                row = self.status(key) if key else self.state
+            except ValueError:
+                row = self.state
+            if row.get('phase') == 'queued':
                 self.discard_queued(dict(phase='cancelled'))
                 return dict(phase='cancelled')
-            if key != self.key or not self.busy():
-                return row
-            self.stop.set()
             self.state['phase'] = 'cancelling'
+            self._busy = False
             return dict(phase='cancelling')
 
     def stop_for_generation(self, only_idle=False):

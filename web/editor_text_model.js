@@ -1,13 +1,18 @@
 // Text records use the ordinary clip envelope so timeline gestures/history stay shared.
 // Media lanes keep their on-disk order; displayTracks puts overlays above them.
-import * as model from './editor_model.js';
+import * as model from './editor_model.js?v=20261210-v72';
 export const TEXT_LIMIT = 8000;
 export const TEXT_DEFAULTS = Object.freeze({font: 'sans', size: 64 / 1080, color: '#ffffff', backing: 'outline', bold: true, align: 'center', x: .5, y: .5, fade: false});
 export const SUBTITLE_DEFAULTS = Object.freeze({font: 'sans', size: 44 / 1080, color: '#ffffff', backing: 'outline', position: 'bottom', margin: .08});
 export const isText = clip => ['text', 'subtitle'].includes(clip?.text_kind);
 export const isTextTrack = track => ['text', 'subtitle'].includes(track?.kind);
 export const hasTextData = record => record?.subtitle_style !== undefined || record?.tracks?.some(isTextTrack);
-export const displayTracks = record => [...record.tracks.filter(t => t.kind === 'subtitle'), ...record.tracks.filter(t => t.kind === 'text'), ...record.tracks.filter(t => !isTextTrack(t))];
+export const displayTracks = record => [
+    ...record.tracks.filter(t => t.kind === 'subtitle'),
+    ...record.tracks.filter(t => t.kind === 'text'),
+    ...record.tracks.filter(t => t.kind === 'video').reverse(),
+    ...record.tracks.filter(t => t.kind === 'audio'),
+];
 export const defaults = kind => kind === 'subtitle' ? SUBTITLE_DEFAULTS : TEXT_DEFAULTS;
 export const styleOf = (record, clip) => ({...defaults(clip.text_kind), ...(clip.text_kind === 'subtitle' ? record.subtitle_style : clip.text_style)});
 const check = (ok, code = 'text') => { if (!ok) throw new model.EditError(code); };
@@ -32,7 +37,7 @@ export function cleanStyle(raw = {}, kind = 'text') {
 }
 const freeze = value => { if (value && typeof value === 'object') { Object.values(value).forEach(freeze); Object.freeze(value); } return value; };
 export function readTextProject(raw, parseMedia) {
-    check(Array.isArray(raw.tracks) && raw.tracks.length <= 5, 'track');
+    check(Array.isArray(raw.tracks) && raw.tracks.length <= model.RULES.maxTracks + 2, 'track');
     const media = {...raw, tracks: raw.tracks.filter(t => !isTextTrack(t))}; delete media.subtitle_style;
     const result = structuredClone(parseMedia(media)), ids = new Set(result.tracks.flatMap(t => t.clips.map(c => c.id))), seen = new Set();
     for (const track of raw.tracks.filter(isTextTrack)) {
@@ -59,7 +64,7 @@ export function readTextProject(raw, parseMedia) {
     }
     const style = cleanStyle(raw.subtitle_style, 'subtitle');
     if (Object.keys(style).length && result.tracks.some(t => t.kind === 'subtitle')) result.subtitle_style = style;
-    result.tracks.sort((a,b) => ['v1','a1','a2','t1','s1'].indexOf(a.id) - ['v1','a1','a2','t1','s1'].indexOf(b.id));
+    result.tracks.sort(model.compareTracks);
     return freeze(result);
 }
 export function assertUnlocked(record, ids) {

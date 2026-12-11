@@ -26,7 +26,7 @@ def decode_to_file(latents, audio_latents, out_path, *, base, offload=False, pre
                    preload=False, pin_weights=False, artifacts_dir=None, phase_callback=None,
                    stream_output=False, stream_weights=False, resident_blocks=0, model_cache=None,
                    linear_compute_cache=False, continuation=None, audio_lead_in_callback=None, output_size=None,
-                   hide_tail_frames=0):
+                   preview_crop=None, hide_tail_frames=0):
     from .continuation import validate_hide_tail
     validate_hide_tail(hide_tail_frames)
     def phase(name):
@@ -257,6 +257,14 @@ def decode_to_file(latents, audio_latents, out_path, *, base, offload=False, pre
             from .output_fit import fit_frames
             encode_video(fit_frames(frames, *output_size), fps=FPS, output_path=str(temporary), audio=audio,
                          audio_sample_rate=rate)
+        elif preview_crop is not None:
+            # Trim alignment padding from the preview MP4 so its aspect matches the target;
+            # first-pass.pt keeps the uncropped latents for Run second pass.
+            from .output_fit import crop_chunk_count, crop_frames
+            encode_video(crop_frames(frames, preview_crop['left'], preview_crop['top'],
+                                     preview_crop['width'], preview_crop['height']),
+                         fps=FPS, output_path=str(temporary), audio=audio, audio_sample_rate=rate,
+                         video_chunks_number=crop_chunk_count(len(frames)))
         else:
             encode_video(frames, fps=FPS, output_path=str(temporary), audio=audio, audio_sample_rate=rate)
         temporary.replace(destination)

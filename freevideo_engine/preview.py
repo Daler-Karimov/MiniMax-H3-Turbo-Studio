@@ -24,6 +24,28 @@ def validate_flags(preview, refine_from, two_pass, base_steps=None):
         raise ValueError('A preview uses two-pass generation, which runs only with 8 first-pass steps')
 
 
+def has_first_pass(output, native=False):
+    """True when a preview MP4 still has all retained first-pass files for Run second pass."""
+    try:
+        output = Path(output).expanduser().resolve()
+        if output.suffix.lower() != '.mp4' or not output.is_file():
+            return False
+        folder = output.with_suffix('.artifacts')
+        names = MAC_FILES if native else CUDA_FILES
+        if not all((folder / name).is_file() and (folder / name).stat().st_size > 0 for name in names):
+            return False
+        report = json.loads(output.with_suffix('.request.json').read_text(encoding='utf-8'))
+        if not isinstance(report, dict) or report.get('success') is not True or not report.get('preview'):
+            return False
+        if not native:
+            from .decode_resume import first_pass_complete
+            if not first_pass_complete(json.loads((folder / 'first-pass.engine.json').read_text(encoding='utf-8'))):
+                return False
+        return True
+    except (OSError, ValueError, TypeError):
+        return False
+
+
 def source(output, native=False):
     """The retained first pass of a finished preview MP4, or a clear error."""
     output = Path(output).expanduser().resolve()

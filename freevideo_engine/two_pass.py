@@ -104,6 +104,13 @@ def sampling_canvas(canvas, *, staged=False, media=None, conditioned=False):
 # pixels: 896x512 and 1120x640 for 1344x768) and lift it by that factor.
 SCALES = (2, 1.5, 1.2)
 
+# When a scale below 2 forces extreme alignment padding or aspect-ratio shift on
+# one axis (e.g. 800x1728 @ 1.2x -> first 800x1440, lift 960x1728: 16.7% width
+# padding and 18.2% aspect shift), step up to the next larger supported scale
+# (1.5 -> 2) so the first pass and encoded continuation tails keep clean framing.
+MAX_SUB2_PAD_FRACTION = 0.13
+MAX_SUB2_ASPECT_SHIFT = 0.09
+
 
 def first_canvas(target, scale):
     """The first-pass canvas and its lift for a factor below 2: multiples of 32 whose
@@ -117,6 +124,50 @@ def first_canvas(target, scale):
         return 32 * int(units), int(32 * units * factor)
     (w, lift_w), (h, lift_h) = side(target['width']), side(target['height'])
     return dict(width=w, height=h, frames=target['frames']), dict(width=lift_w, height=lift_h, frames=target['frames'])
+
+
+def _sub2_canvas_acceptable(target, first, lift):
+    from math import log
+    tw, th = target['width'], target['height']
+    lw, lh = lift['width'], lift['height']
+    fw, fh = first['width'], first['height']
+    pad = max((lw - tw) / lw, (lh - th) / lh)
+    aspect_shift = abs(log((fw / fh) / (tw / th)))
+    return pad <= MAX_SUB2_PAD_FRACTION and aspect_shift <= MAX_SUB2_ASPECT_SHIFT
+
+
+def select_sub2_canvas(target, scale, fallback_first, fallback_lift):
+    """Pick the smallest supported scale >= `scale` whose alignment crop stays bounded,
+    falling back to the 2x plan when needed."""
+    for candidate in (1.2, 1.5):
+        if candidate < scale:
+            continue
+        first, lift = first_canvas(target, candidate)
+        if _sub2_canvas_acceptable(target, first, lift):
+            return candidate, first, lift
+    return 2, fallback_first, fallback_lift
+
+
+def preview_crop_box(sampling_plan):
+    """Visible (left, top, width, height) in first-pass pixels matching the final target aspect,
+    or None when no alignment crop is needed. Dimensions stay even for yuv420p MP4."""
+    if not isinstance(sampling_plan, dict) or not sampling_plan.get('enabled'):
+        return None
+    first = sampling_plan.get('first')
+    lift = sampling_plan.get('upscale_target')
+    crop = sampling_plan.get('crop')
+    if not (isinstance(first, dict) and isinstance(lift, dict) and isinstance(crop, dict)):
+        return None
+    fw, fh = int(first['width']), int(first['height'])
+    lw, lh = int(lift['width']), int(lift['height'])
+    cw, ch = int(crop['width']), int(crop['height'])
+    if lw <= 0 or lh <= 0 or (lw == cw and lh == ch):
+        return None
+    vis_w = min(fw, max(2, round(cw * fw / lw / 2) * 2))
+    vis_h = min(fh, max(2, round(ch * fh / lh / 2) * 2))
+    if vis_w == fw and vis_h == fh:
+        return None
+    return dict(left=(fw - vis_w) // 2, top=(fh - vis_h) // 2, width=vis_w, height=vis_h)
 
 
 def plan(canvas, enabled=True, task='t2va', *, base_steps=8, refine_steps=3, staged=False, scale=2):
@@ -175,7 +226,7 @@ def plan(canvas, enabled=True, task='t2va', *, base_steps=8, refine_steps=3, sta
             first = lift = dict(shape)
             upscaling, scale = False, 2
     if upscaling and scale != 2:
-        first, lift = first_canvas(target, scale)
+        scale, first, lift = select_sub2_canvas(target, scale, first, lift)
     if not upscaling:
         crop = dict(left=0, top=0, width=target['width'], height=target['height'])
     else:

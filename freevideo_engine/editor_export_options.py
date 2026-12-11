@@ -87,12 +87,12 @@ def audio_lead_start(start, tracks):
     Crossfade extras use independent readers. Envelopes keep timeline positions;
     only the encoder input is cut. The current base has no continuation chains.
     """
-    return min([start] + [clip['start'] for track, clips in tracks.items() if track != 'v1'
+    return min([start] + [clip['start'] for track, clips in tracks.items() if track.startswith('a')
                          for clip in clips if clip['start'] <= start < clip['start'] + clip['frames']])
 
 
 def frame_tracks(tracks, start, number):
-    return tracks.items() if number >= start else ((key, clips) for key, clips in tracks.items() if key != 'v1')
+    return tracks.items() if number >= start else ((key, clips) for key, clips in tracks.items() if key.startswith('a'))
 
 
 def sound_samples(mixed, options):

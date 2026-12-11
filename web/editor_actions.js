@@ -11,9 +11,9 @@
 // at zero like a group drag. Tracks stay fixed: null keeps all original lanes;
 // an explicit track must be an original lane of the group. No snapping here.
 // A cut by the user (the default) takes the block from the agent; by: 'agent' keeps its mark.
-import * as model from './editor_model.js';
-import {assertUnlocked} from './editor_text_model.js';
-import {copyContent, pasteContent, playheadTargets, removableGaps} from './editor_room.js';
+import * as model from './editor_model.js?v=20261210-v72';
+import {assertUnlocked} from './editor_text_model.js?v=20261210-v72';
+import {copyContent, pasteContent, playheadTargets, removableGaps} from './editor_room.js?v=20261210-v72';
 
 const end = clip => clip.start + clip.frames;
 const codes = new Set(['busy', 'locked', 'audio_full', 'overlap', 'range', 'text']);
@@ -48,6 +48,15 @@ export function trimAt(record, ids, frame, edge, {by = 'user'} = {}) {
 }
 export function removeParts(record, ids) {
     return edit(() => model.remove(record, linkedIds(record, ids)));
+}
+export function unlinkParts(record, ids) {
+    return edit(() => model.unlink(record, linkedIds(record, ids)));
+}
+export function removeVideoOnly(record, ids) {
+    return edit(() => model.removeByKind(record, linkedIds(record, ids), 'video'));
+}
+export function removeAudioOnly(record, ids) {
+    return edit(() => model.removeByKind(record, linkedIds(record, ids), 'audio'));
 }
 export function removeGaps(record, gap) {
     if (gap !== null) {

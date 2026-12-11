@@ -7,6 +7,7 @@ document.head.append(css);
 const el = (tag, cls) => { const node = document.createElement(tag); node.className = cls; return node; };
 const valid = value => Number.isFinite(value) && value >= 0;
 const duration = value => {
+    if (!Number.isFinite(value) || value < 0 || value > 86400) value = 0;
     const seconds = Math.floor(value);
     return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
 };
@@ -844,10 +845,17 @@ export function createGenerationProgress(t, now = () => Date.now(), {compact = f
             || ['complete', 'failed', 'cancelled'].includes(state.phase);
         const age = Math.max(0, (now() - lastProgressAt) / 1000);
         const overallAge = ended ? 0 : Math.max(0, (now() - overallAt) / 1000);
-        // The page counts from its first message until the engine's own elapsed time
-        // arrives; that switch never moves the shown time back within a request.
-        const seconds = elapsedShown = Math.max(elapsedShown,
-            valid(overall.elapsed_seconds) ? overall.elapsed_seconds + overallAge + elapsedLead : (now()-started)/1000);
+        if (!started || started <= 0 || started > now() || (now() - started) > 86400 * 1000) {
+            started = now();
+        }
+        const overallElapsed = (valid(overall.elapsed_seconds) && overall.elapsed_seconds >= 0 && overall.elapsed_seconds < 86400)
+            ? overall.elapsed_seconds : null;
+        const boundedLead = (elapsedLead >= 0 && elapsedLead < 3600) ? elapsedLead : 0;
+        const currentElapsed = overallElapsed !== null
+            ? overallElapsed + overallAge + boundedLead
+            : Math.max(0, (now() - started) / 1000);
+        if (elapsedShown > 86400) elapsedShown = 0;
+        const seconds = elapsedShown = Math.max(elapsedShown, Math.min(86400, currentElapsed));
         elapsed.textContent = `${t('Elapsed', '已用时')} ${duration(Math.max(0, seconds))}`;
         if (ended) remainingSeconds = null;
         if (remainingSeconds !== null) {
@@ -901,11 +909,15 @@ export function createGenerationProgress(t, now = () => Date.now(), {compact = f
             // The engine's first message after the page's own placeholder is the
             // same click: keep counting from it. The placeholder lasts from this
             // node's own start until any engine message, its end, or hide().
-            const sameClick = placeholder && message.stream_id !== undefined;
+            const sameClick = placeholder && message.stream_id !== undefined && started > 0 && (now() - started) < 3600000;
             // From then on the engine's elapsed time is offset by the wait before it began.
-            const firstAt = valid(message.received_at) ? message.received_at : now();
-            elapsedLead = sameClick ? Math.max(0, (firstAt - started) / 1000
-                - (valid(message.overall?.elapsed_seconds) ? message.overall.elapsed_seconds : 0)) : 0;
+            const firstAt = valid(message.received_at) && message.received_at > 0 && message.received_at <= (now() + 5000)
+                ? message.received_at : now();
+            const messageElapsed = (valid(message.overall?.elapsed_seconds) && message.overall.elapsed_seconds >= 0 && message.overall.elapsed_seconds < 86400)
+                ? message.overall.elapsed_seconds : 0;
+            elapsedLead = (sameClick && firstAt >= started)
+                ? Math.min(3600, Math.max(0, (firstAt - started) / 1000 - messageElapsed))
+                : 0;
             if (!sameClick) { started = now(); elapsedShown = 0; }
             placeholder = message.stream_id === undefined && !terminal;
             state = {}; overall = {}; overallAt = now(); shownFraction = null; estimateSource = null;
@@ -1049,7 +1061,7 @@ export function createGenerationProgress(t, now = () => Date.now(), {compact = f
     }
     function hide() {
         clearFrames();
-        element.hidden = true; status.hidden = true; recovery = ''; placeholder = false; elapsedLead = 0; trims.clear(); lowMemory = false; compatibility = null; references = false; hasHeartbeat = false; splitFailed = null;
+        element.hidden = true; status.hidden = true; recovery = ''; placeholder = false; started = 0; elapsedLead = 0; trims.clear(); lowMemory = false; compatibility = null; references = false; hasHeartbeat = false; splitFailed = null;
         compatibilityNote.hidden = true; compatibilityNote.textContent = '';
         memoryTight = null; firstPassOver = false;
         elapsedShown = 0;

@@ -59,8 +59,9 @@ class ComfyHost:
         for name in ('first', 'last', 'reference_audio'):
             inputs.pop(name, None)
         if isinstance(inputs.get('assets'), str):
+            import folder_paths
             from .comfy_assets import continued_assets
-            inputs['assets'] = continued_assets(inputs['assets'])
+            inputs['assets'] = continued_assets(inputs['assets'], folder_paths.get_input_directory())
 
     def inputs(self, block_inputs):
         schema = _generate_inputs()
@@ -91,6 +92,18 @@ class ComfyHost:
         return output.is_relative_to(root) and output.is_file()
 
     def submit(self, prompt_id, prompt, extra_data):
+        if isinstance(extra_data, dict) and extra_data.get('freevideo_chain') and isinstance(prompt, dict):
+            try:
+                import folder_paths
+                from .comfy_assets import prune_missing_references
+                input_dir = folder_paths.get_input_directory()
+                for row in prompt.values():
+                    if isinstance(row, dict) and row.get('class_type') == 'FreeVideoMedia':
+                        inputs = row.get('inputs')
+                        if isinstance(inputs, dict) and isinstance(inputs.get('assets'), str):
+                            inputs['assets'] = prune_missing_references(inputs['assets'], input_dir)
+            except Exception:
+                pass
         try:
             from comfy.cli_args import args
         except ImportError:
@@ -127,7 +140,22 @@ class ComfyHost:
                 parts = [(value.get('error') or {}).get('message') or 'Prompt validation failed']
                 first = next(iter((value.get('node_errors') or {}).values()), None)
                 if first:
-                    parts.append(json.dumps(first, ensure_ascii=False))
+                    errors = first.get('errors') if isinstance(first, dict) else None
+                    if isinstance(errors, list) and errors:
+                        unique_msgs = []
+                        for err in errors:
+                            if isinstance(err, dict):
+                                d = err.get('details') or err.get('message') or ''
+                                if ' - ' in d:
+                                    d = d.split(' - ', 1)[1].strip()
+                                if d and d not in unique_msgs:
+                                    unique_msgs.append(d)
+                        if unique_msgs:
+                            parts.append('; '.join(unique_msgs))
+                        else:
+                            parts.append(json.dumps(first, ensure_ascii=False))
+                    else:
+                        parts.append(json.dumps(first, ensure_ascii=False))
                 raise RuntimeError('; '.join(parts)) from None
             except (ValueError, TypeError, AttributeError):
                 raise RuntimeError('Prompt validation failed') from None

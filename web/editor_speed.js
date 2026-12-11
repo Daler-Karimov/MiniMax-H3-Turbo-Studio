@@ -1,6 +1,6 @@
-import {row, number, disabledReason} from './editor_adjust.js';
-import * as model from './editor_model.js';
-import {setSpeed, normalizeSpeed, percent, sourceFrames} from './editor_speed_model.js';
+import {row, number, disabledReason} from './editor_adjust.js?v=20261210-v72';
+import * as model from './editor_model.js?v=20261210-v72';
+import {setSpeed, normalizeSpeed, percent, sourceFrames} from './editor_speed_model.js?v=20261210-v72';
 
 const el = (tag, cls, text) => { const node = document.createElement(tag); if (cls) node.className = cls; if (text != null) node.textContent = text; return node; };
 let styles;

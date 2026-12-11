@@ -33,3 +33,261 @@
  .fv-editor[data-adjust-available=true] .fv-ed-toolbar .fv-ed-zoom-slider{width:40px}
  .fv-editor[data-adjust-available=true] .fv-ed-toolbar .fv-ed-previous span{display:none}
 }
+
+/* Generation Settings Card in Edit Mode (matching Studio / Create mode) */
+.fv-ed-gen-card {
+    margin-top: 6px;
+    margin-bottom: 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    width: 100%;
+    box-sizing: border-box;
+}
+.fv-ed-gen-card .fv-section {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px;
+    background: var(--fv-card, rgba(255, 255, 255, 0.03));
+    border: 1px solid var(--fv-border, rgba(255, 255, 255, 0.1));
+    border-radius: var(--fv-r-md, 8px);
+}
+.fv-ed-gen-card .fv-section-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+}
+.fv-ed-gen-card .fv-label {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--fv-ink, rgba(255, 255, 255, 0.95));
+}
+.fv-ed-gen-card .fv-shapes {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 5px;
+}
+.fv-ed-gen-card .fv-shape {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    font-size: 10px;
+    padding: 6px 2px;
+    color: var(--fv-muted, rgba(255, 255, 255, 0.6));
+    min-height: 52px;
+    background: var(--fv-bg, #0f1620);
+    border: 1px solid var(--fv-border, rgba(255, 255, 255, 0.08));
+    border-radius: var(--fv-r-sm, 6px);
+    cursor: pointer;
+    transition: all 0.15s ease;
+    overflow: hidden;
+    box-sizing: border-box;
+}
+.fv-ed-gen-card .fv-shape-label {
+    font-size: 10px;
+    font-weight: 500;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 100%;
+    text-align: center;
+}
+.fv-ed-gen-card .fv-shape:hover {
+    background: var(--fv-raised, rgba(255, 255, 255, 0.08));
+    color: var(--fv-ink, #fff);
+}
+.fv-ed-gen-card .fv-shape[aria-pressed=true] {
+    background: var(--fv-selected, rgba(59, 130, 246, 0.18));
+    border-color: var(--fv-accent, #3b82f6);
+    color: var(--fv-accent, #3b82f6);
+    font-weight: 600;
+}
+.fv-ed-gen-card .fv-shape-icon {
+    display: block;
+    width: 22px;
+    height: 13px;
+    border: 1.5px solid currentColor;
+    border-radius: 2px;
+    flex-shrink: 0;
+}
+.fv-ed-gen-card .fv-shape[data-ratio='9:16'] .fv-shape-icon {
+    width: 13px;
+    height: 22px;
+}
+.fv-ed-gen-card .fv-shape[data-ratio='1:1'] .fv-shape-icon {
+    width: 16px;
+    height: 16px;
+}
+.fv-ed-gen-card .fv-shape[data-ratio='input'] .fv-shape-icon {
+    border-style: dashed;
+    width: 18px;
+    height: 14px;
+}
+.fv-ed-gen-card .fv-fields {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+}
+.fv-ed-gen-card .fv-field {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+}
+.fv-ed-gen-card .fv-field > span {
+    font-size: 10px;
+    color: var(--fv-muted, rgba(255, 255, 255, 0.6));
+    margin-bottom: 4px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+.fv-editor .fv-ed-gen-card .fv-resolution-select {
+    position: relative;
+    width: 100%;
+}
+.fv-editor .fv-ed-gen-card .fv-resolution-select select {
+    width: 100%;
+    height: 30px;
+    padding: 3px 24px 3px 8px;
+    border-radius: var(--fv-r-sm, 6px);
+    border: 1px solid var(--fv-border, rgba(255, 255, 255, 0.1));
+    background: var(--fv-bg, #0f1620);
+    color: transparent !important;
+    font-size: 11px;
+    cursor: pointer;
+    box-sizing: border-box;
+    appearance: none;
+    -webkit-appearance: none;
+}
+.fv-editor .fv-ed-gen-card .fv-resolution-select select option {
+    background: #0f1620;
+    color: var(--fv-ink, #fff);
+}
+.fv-editor .fv-ed-gen-card .fv-resolution-value {
+    position: absolute;
+    inset: 0 24px 0 8px;
+    display: flex;
+    align-items: center;
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--fv-ink, #fff);
+    pointer-events: none;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+.fv-editor .fv-ed-gen-card .fv-resolution-select > .fv-icon {
+    position: absolute;
+    right: 8px;
+    top: 50%;
+    transform: translateY(-50%);
+    pointer-events: none;
+    opacity: 0.6;
+}
+.fv-ed-gen-card .fv-field input[type=number] {
+    width: 100%;
+    height: 30px;
+    padding: 3px 6px;
+    border-radius: var(--fv-r-sm, 6px);
+    border: 1px solid var(--fv-border, rgba(255, 255, 255, 0.1));
+    background: var(--fv-bg, #0f1620);
+    color: var(--fv-ink, #fff);
+    font-size: 11px;
+    box-sizing: border-box;
+}
+.fv-ed-gen-card .fv-canvas-note {
+    display: flex;
+    justify-content: flex-end;
+    font-size: 10px;
+    color: var(--fv-muted, rgba(255, 255, 255, 0.5));
+    font-variant-numeric: tabular-nums;
+}
+.fv-ed-gen-card .fv-quality-pills {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 3px;
+    background: rgba(0, 0, 0, 0.3);
+    padding: 2px;
+    border-radius: var(--fv-r-sm, 6px);
+    border: 1px solid var(--fv-border, rgba(255, 255, 255, 0.08));
+}
+.fv-ed-gen-card .fv-quality-btn {
+    height: 26px;
+    padding: 0 2px;
+    border: none;
+    border-radius: 4px;
+    background: transparent;
+    color: var(--fv-muted, rgba(255, 255, 255, 0.65));
+    font-size: 10px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: all 0.15s ease;
+    text-align: center;
+    white-space: nowrap;
+}
+.fv-ed-gen-card .fv-quality-btn:hover {
+    color: #fff;
+    background: rgba(255, 255, 255, 0.08);
+}
+.fv-ed-gen-card .fv-quality-btn.fv-active,
+.fv-ed-gen-card .fv-quality-btn[aria-checked=true] {
+    background: var(--fv-accent, #3b82f6);
+    color: #fff;
+    font-weight: 600;
+    box-shadow: 0 1px 4px rgba(59, 130, 246, 0.4);
+}
+.fv-ed-gen-card .fv-two-pass {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 8px 10px;
+    border: 1px solid var(--fv-border, rgba(255, 255, 255, 0.08));
+    border-radius: var(--fv-r-sm, 6px);
+    background: var(--fv-bg, #0f1620);
+    box-sizing: border-box;
+}
+.fv-ed-gen-card .fv-two-pass > span {
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--fv-ink, #eee);
+    white-space: nowrap !important;
+    flex-shrink: 0 !important;
+}
+.fv-ed-gen-card .fv-pass-mode {
+    display: inline-flex;
+    flex: none !important;
+    gap: 2px;
+    padding: 2px;
+    border-radius: 4px;
+    background: rgba(0, 0, 0, 0.25);
+    width: auto !important;
+    box-sizing: border-box;
+}
+.fv-ed-gen-card .fv-pass-mode button {
+    height: 24px;
+    padding: 0 8px;
+    border: 1px solid transparent;
+    border-radius: 3px;
+    background: transparent;
+    color: var(--fv-muted, rgba(255, 255, 255, 0.6));
+    font-size: 11px;
+    cursor: pointer;
+    transition: all 0.15s ease;
+    white-space: nowrap !important;
+    text-align: center;
+    flex: none;
+}
+.fv-ed-gen-card .fv-pass-mode button:hover {
+    color: #fff;
+}
+.fv-ed-gen-card .fv-pass-mode button[aria-checked=true] {
+    background: var(--fv-raised, rgba(255, 255, 255, 0.15));
+    color: #fff;
+    font-weight: 600;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.3);
+}

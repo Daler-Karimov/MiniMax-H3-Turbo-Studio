@@ -1,10 +1,10 @@
-// Keep this adapter independent of the editing module graph: even a parse or
+﻿// Keep this adapter independent of the editing module graph: even a parse or
 // evaluation error in that graph must leave the current workspace usable.
 import {app} from '../../scripts/app.js';
 
 export async function openEditorView(node, options) {
     try {
-        const entry = await import('./editor_entry.js');
+        const entry = await import('./editor_entry.js?v=20261210-v72');
         if (options?.isCurrent?.() === false) return null;
         return entry.openEditorView(node, options);
     } catch (error) {
@@ -12,7 +12,7 @@ export async function openEditorView(node, options) {
         console.warn('FreeVideo edit view:', error);
         const language = new URLSearchParams(location.search).get('freevideo_lang');
         const cn = language === 'zh' || (language !== 'en' && String(navigator.language || '').toLowerCase().startsWith('zh'));
-        const detail = cn ? '没有完成，请重试' : 'Could not complete. Try again.';
+        const detail = cn ? 'жІЎжњ‰е®Њж€ђпјЊиЇ·й‡ЌиЇ•' : 'Could not complete. Try again.';
         // The native modal is above the host's toast layer. Also use the
         // workspace's existing failure status so the message stays visible.
         const status = options?.studio?.querySelector('.fv-status');

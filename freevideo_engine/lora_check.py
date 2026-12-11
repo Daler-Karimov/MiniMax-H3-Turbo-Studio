@@ -230,6 +230,130 @@ def summarize(shapes, metadata):
     return dict(keys=len(shapes), first=first, base=base)
 
 
+_ATTN_KEY_RE = re.compile(r'(?:^|[._])(?:attn|to_q|to_k|to_v|qkv|to_out|qkv_proj|out_proj)(?:[._]|$)', re.I)
+_MLP_KEY_RE = re.compile(r'(?:^|[._])(?:mlp|ff\.net|fc1|fc2|feed_forward)(?:[._]|$)', re.I)
+_BLOCK_NUM_RE = re.compile(r'(?:transformer_blocks|blocks)[._](\d+)[._]')
+_LORA_DOWN_RE = re.compile(r'(?:lora_down|lora_A)(?:\.weight)?$')
+
+
+def _skipped_groups(skipped):
+    groups = {}
+    for _reason, target in skipped or ():
+        t = str(target or '').lower()
+        if 'audio' in t:
+            g = 'audio'
+        elif 'refiner' in t:
+            g = 'token_refiner'
+        elif 'adaln' in t or 'mod' in t or 'time_embed' in t:
+            g = 'adaln'
+        else:
+            g = 'other'
+        groups[g] = groups.get(g, 0) + 1
+    return groups
+
+
+def extract_profile(shapes, metadata, *, skipped=None, file_name=None):
+    """Algorithmic structural & training profile from safetensors header only (0 ms, no weights)."""
+    meta = metadata if isinstance(metadata, dict) else {}
+    attn_keys = 0
+    mlp_keys = 0
+    blocks = set()
+    ranks = set()
+    for key, shape in (shapes or {}).items():
+        if not isinstance(key, str):
+            continue
+        low = key.lower()
+        is_refiner = 'refiner' in low
+        if not is_refiner:
+            if _ATTN_KEY_RE.search(low):
+                attn_keys += 1
+            if _MLP_KEY_RE.search(low):
+                mlp_keys += 1
+            m_blk = _BLOCK_NUM_RE.search(key)
+            if m_blk:
+                blocks.add(int(m_blk.group(1)))
+        if _LORA_DOWN_RE.search(key) and isinstance(shape, (list, tuple)) and len(shape) >= 2:
+            r = min(int(shape[0]), int(shape[1]))
+            if r > 0:
+                ranks.add(r)
+
+    if attn_keys > 0 and mlp_keys > 0:
+        layer_scope = 'full'
+    elif mlp_keys > 0:
+        layer_scope = 'mlp_only'
+    elif attn_keys > 0:
+        layer_scope = 'attn_only'
+    else:
+        layer_scope = 'other'
+
+    blocks_range = [min(blocks), max(blocks)] if blocks else None
+    ranks_sorted = sorted(ranks)
+    skipped_groups = _skipped_groups(skipped)
+
+    train_modes = []
+    flags = []
+    train_resolution = None
+
+    overlay = str(meta.get('ss_h3_overlay_weights') or '').lower()
+    if 'ref2v' in overlay:
+        train_modes.append('ref2va')
+    elif 'fl2v' in overlay:
+        train_modes.extend(['i2v', 'fl2va'])
+
+    # Caption dropout 1.0 -> trained completely unconditionally without prompts.
+    cap_drop = meta.get('ss_h3_caption_dropout_rate')
+    if cap_drop is not None:
+        try:
+            if float(cap_drop) >= 0.99:
+                flags.append('no_text')
+        except (ValueError, TypeError):
+            pass
+
+    ds_raw = meta.get('ss_datasets')
+    if isinstance(ds_raw, str) and ds_raw.strip():
+        try:
+            ds_list = json.loads(ds_raw)
+            if isinstance(ds_list, list) and ds_list:
+                has_video_dir = any(isinstance(d, dict) and d.get('video_directory') for d in ds_list)
+                has_image_dir = any(isinstance(d, dict) and d.get('image_directory') for d in ds_list)
+                if has_image_dir and not has_video_dir:
+                    flags.append('static_dataset')
+                resolutions = []
+                for d in ds_list:
+                    res = d.get('resolution') if isinstance(d, dict) else None
+                    if isinstance(res, list) and len(res) == 2 and all(isinstance(x, (int, float)) for x in res):
+                        resolutions.append([int(res[0]), int(res[1])])
+                if resolutions:
+                    train_resolution = max(resolutions, key=lambda pair: pair[0] * pair[1])
+                    if max(train_resolution) <= 320:
+                        flags.append('low_res')
+        except (ValueError, TypeError):
+            pass
+
+    title_blob = ' '.join(str(x or '') for x in (file_name, meta.get('modelspec.title'), meta.get('ss_output_name'))).lower()
+    if not train_modes:
+        if re.search(r'(?:^|[\W_])ref2v(?:a)?(?:$|[\W_])', title_blob):
+            train_modes.append('ref2va')
+        elif re.search(r'(?:^|[\W_])(?:fl2v(?:a)?|i2v(?:a)?)(?:$|[\W_])', title_blob):
+            train_modes.extend(['i2v', 'fl2va'])
+        elif re.search(r'(?:^|[\W_])t2v(?:a)?(?:$|[\W_])', title_blob):
+            train_modes.append('t2v')
+    if re.search(r'\b(?:vbvr|reasoning)\b', title_blob):
+        flags.append('reasoning')
+
+    return {
+        'layer_scope': layer_scope,
+        'blocks_range': blocks_range,
+        'ranks': ranks_sorted,
+        'skipped_groups': skipped_groups,
+        'train_modes': list(dict.fromkeys(train_modes)),
+        'flags': list(dict.fromkeys(flags)),
+        'train_resolution': train_resolution,
+        'recommended_strength': None,
+        'civitai_checked': False,
+    }
+
+
 def check_file(path, *, int8_targets=None):
     """{'usable', 'reason', ...} for a LoRA file, remembered until the file changes."""
     try:
@@ -247,7 +371,13 @@ def check_file(path, *, int8_targets=None):
         shapes, metadata = read_header(path)
         skipped = []
         problem = assess(shapes, int8_targets=int8_targets, skipped=skipped)
-        result = {'usable': problem is None, 'reason': None, **(problem or {}), 'summary': summarize(shapes, metadata)}
+        result = {
+            'usable': problem is None,
+            'reason': None,
+            **(problem or {}),
+            'summary': summarize(shapes, metadata),
+            'profile': extract_profile(shapes, metadata, skipped=skipped, file_name=os.path.basename(str(path))),
+        }
         if int8_targets is not None:
             result['partial'] = len(skipped)
     except (OSError, ValueError):

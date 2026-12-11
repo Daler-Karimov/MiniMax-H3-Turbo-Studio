@@ -495,7 +495,8 @@ def register():
                     if len(request.query.getall(key)) != 1:
                         raise specs.SpecError(contract.diagnostic('/query/' + (contract.pointer(key) if key in definition['query']['properties'] else '<unknown>'), 'supplied once', None))
                 try:
-                    request[query_key] = contract.query_values(definition['query'], request.query)
+                    clean_query = {k: v for k, v in request.query.items() if k not in ('_fv_page', '_fv_csrf', '_fv_match')}
+                    request[query_key] = contract.query_values(definition['query'], clean_query)
                 except specs.SpecError as error:
                     error.code = 'invalid_capabilities_query' if suffix == '/capabilities' else 'invalid_wait' if suffix == '/jobs/{id}' else 'invalid_request'
                     raise
@@ -653,7 +654,11 @@ def register():
     async def read_body(request, limit, optional=False):
         if optional and not request.can_read_body:
             return {}
-        if request.content_type != 'application/json':
+        # Local reverse proxies (e.g. SwarmUI /ComfyBackendDirect) omit Content-Type on PATCH/DELETE streams;
+        # still reject any explicit non-JSON Content-Type and parse strict JSON below.
+        missing_ct_proxied = ('Content-Type' not in request.headers and request.method in ('PATCH', 'DELETE')
+                              and valid_page_session(request))
+        if request.content_type != 'application/json' and not missing_ct_proxied:
             raise JobError('unsupported_media_type', 'JSON required')
         data = bytearray()
         async for chunk in request.content.iter_chunked(64 * 1024):
@@ -679,8 +684,11 @@ def register():
         return request[body_key]
 
     def valid_page_session(request):
-        page = page_sessions.get(request.cookies.get('freevideo_agent_page', ''))
-        csrf = request.headers.get('X-FreeVideo-CSRF', '')
+        cookie_key = request.cookies.get('freevideo_agent_page', '')
+        header_csrf = request.headers.get('X-FreeVideo-CSRF', '')
+        page_key = cookie_key or request.query.get('_fv_page', '')
+        csrf = header_csrf or request.query.get('_fv_csrf', '')
+        page = page_sessions.get(page_key)
         return (page is not None and page[1] >= time.monotonic() and bool(csrf)
                 and secrets.compare_digest(csrf.encode(), page[0].encode()))
 
@@ -746,10 +754,10 @@ def register():
             if len(page_sessions) >= 256:
                 page_sessions.pop(next(iter(page_sessions)))
             page_sessions[current] = (secrets.token_urlsafe(32), stamp + 12 * 3600)
-        response = reply(dict(csrf=page_sessions[current][0]))
-        # The cookie follows the copy the page asked: its later calls go to the same one.
+        response = reply(dict(csrf=page_sessions[current][0], session=current))
+        # Use path='/' so subpath reverse proxies (e.g. /ComfyBackendDirect) can also send the cookie if forwarded.
         response.set_cookie('freevideo_agent_page', current, httponly=True, samesite='Strict', secure=request.secure,
-                            path=('/api' if request.path.startswith('/api/') else '') + '/freevideo', max_age=12 * 3600)
+                            path='/', max_age=12 * 3600)
         return response
 
     # Page controls stay outside the Agent contract and never use its bearer token.
@@ -1972,7 +1980,7 @@ def register():
             by = 'user' if local and not authenticated else 'agent'
             if operation == 'create':
                 return reply(await asyncio.to_thread(cast.create, value, by=by, ref=ref, local=False, client=client), 201)
-            revision = request.headers.get('If-Match')
+            revision = request.headers.get('If-Match') or request.query.get('_fv_match')
             # HTTP callers never name local paths; only in-process callers may pass local=True.
             options = dict(local=False) if operation == 'update' else {}
             return reply(await asyncio.to_thread(getattr(cast, operation), identity, value, by=by, ref=ref,

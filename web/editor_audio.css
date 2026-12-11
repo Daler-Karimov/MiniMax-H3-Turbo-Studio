@@ -5,9 +5,11 @@
 .fv-ed-track-head>svg{display:none}
 .fv-ed-track-head>span:not(.fv-ed-audio-track-controls){white-space:nowrap}
 .fv-ed-audio-track-controls{display:flex;gap:1px}
-.fv-ed-track-view .fv-ed-audio-track-switch{display:grid;place-items:center;padding:2px;width:24px;height:28px;border:0;border-radius:4px;background:transparent;opacity:.5;cursor:pointer}
-.fv-ed-audio-track-switch:hover,.fv-ed-audio-track-switch[aria-pressed=true]{opacity:1!important}
+.fv-ed-track-view .fv-ed-audio-track-switch{display:grid;place-items:center;padding:2px;width:22px;height:26px;border:0;border-radius:4px;background:transparent;opacity:.5;cursor:pointer}
+.fv-ed-audio-track-switch:hover:not(:disabled),.fv-ed-audio-track-switch[aria-pressed=true]{opacity:1!important}
 .fv-ed-audio-track-switch[aria-pressed=true]{color:var(--fv-accent)!important}
+.fv-ed-audio-track-switch.fv-ed-track-remove:hover:not(:disabled){color:var(--fv-danger,#ef4444)!important}
+.fv-ed-audio-track-switch:disabled{opacity:.25!important;cursor:default}
 .fv-ed-track-row[data-muted=true] .fv-ed-clip{opacity:.45}
 .fv-ed-track-row[data-locked=true],.fv-ed-track-row[data-locked=true] *{cursor:not-allowed!important}
 .fv-ed-audio-fades{position:absolute;inset:3px 0;width:100%;height:calc(100% - 6px);fill:none;stroke:var(--fv-ink);stroke-width:1.5;pointer-events:none;z-index:2}

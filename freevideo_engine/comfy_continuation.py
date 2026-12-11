@@ -83,7 +83,14 @@ def resolve_continue_from(value, output_directory, input_directory):
             or path.suffix.lower() != '.mp4'):
         raise ValueError(INVALID_FILE)
     roots = tuple(Path(root).resolve() for root in (output_directory, input_directory))
-    candidate = path if path.is_absolute() else roots[0] / path
+    if path.is_absolute():
+        candidate = path
+    else:
+        candidate = roots[0] / path
+        if not candidate.exists():
+            input_candidate = roots[1] / path
+            if input_candidate.is_relative_to(roots[1]) and input_candidate.exists():
+                candidate = input_candidate
     allowed = [root for root in roots if candidate.is_relative_to(root)]
     if not allowed:
         raise ValueError(INVALID_FILE)

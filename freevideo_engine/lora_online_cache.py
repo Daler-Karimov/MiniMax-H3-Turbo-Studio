@@ -17,6 +17,48 @@ from .storage import fingerprint
 from .tensor_io import open_tensors
 
 
+# Prior implementation SHA-256 whose tensor math is byte-identical; only
+# stamp-refresh I/O moved out of manifest.json into lora-file-stamps.json so
+# refreshing NTFS/POSIX ctime stamps never mutates manifest.json's SHA-256.
+COMPATIBLE_IMPLEMENTATIONS = (
+    '03efe5e2cd21c34ffd8db7522ef16ecc291f05fe63322935cef8952869791e0a',
+)
+
+
+def _cache_location(root, identity):
+    identities = [identity] + [dict(identity, implementation_sha256=old)
+                               for old in COMPATIBLE_IMPLEMENTATIONS
+                               if old != identity.get('implementation_sha256')]
+    candidates = []
+    for selected in identities:
+        key = hashlib.sha256(json.dumps(selected, sort_keys=True).encode()).hexdigest()
+        output = Path(root) / ('vdn-online-lora-' + key[:24])
+        candidates.append((output, selected, key))
+        marker = output / 'manifest.json'
+        if marker.is_file():
+            try:
+                saved = json.loads(marker.read_text(encoding='utf-8'))
+                if isinstance(saved, dict) and saved.get('lora_identity') == selected:
+                    return output, selected, key
+            except (OSError, ValueError, UnicodeError):
+                pass
+        if output.exists() and selected is identity:
+            # Never bypass a conflicting current identity with an older directory.
+            return output, selected, key
+    return candidates[0]
+
+
+def _load_stamps(stamps_file, fallback):
+    if stamps_file.is_file():
+        try:
+            loaded = json.loads(stamps_file.read_text(encoding='utf-8'))
+            if isinstance(loaded, dict):
+                return loaded
+        except (OSError, ValueError, UnicodeError):
+            pass
+    return dict(fallback) if isinstance(fallback, dict) else {}
+
+
 def _supported(adapters, linears, skip_modulation=False):
     for adapter in adapters:
         with open_tensors(adapter['path']) as source:
@@ -60,26 +102,28 @@ def prepare(cache, adapters, output_root=None):
         names_sha256=digest(Path(__file__).with_name('lora_names.py')),
         adapters=[{k: v for k, v in row.items() if k != 'path'} for row in adapters],
         arithmetic=('FP8' if precision == 'fp8' else 'ConvRot int8') + ' base plus independent BF16 low-rank branches')
-    key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
-    output = Path(output_root or cache.parent) / ('vdn-online-lora-' + key[:24])
+    output, identity, key = _cache_location(output_root or cache.parent, identity)
     marker = output / 'manifest.json'
+    stamps_file = output / 'lora-file-stamps.json'
     if marker.is_file():
         saved = json.loads(marker.read_text(encoding='utf-8'))
         if saved.get('lora_identity') != identity:
             raise ValueError('Adapter cache identity mismatch')
+        stamps = _load_stamps(stamps_file, saved.get('lora_file_stamps'))
         refreshed = False
         for group in saved['groups']:
             path = output / group['file']
             stamp = fingerprint(path)
-            if stamp != saved['lora_file_stamps'].get(group['file']):
+            if stamp != stamps.get(group['file']):
                 if digest(path) != group['sha256']:
                     raise ValueError('Adapter cache changed: ' + str(path))
-                saved['lora_file_stamps'][group['file']] = stamp
+                stamps[group['file']] = stamp
                 refreshed = True
         if refreshed:
             # Another combination can change a shared inode's link count/ctime.
-            # Recheck it once, rather than rehashing the model on every use.
-            save(marker, saved)
+            # Persist refreshed stamps in a sidecar so manifest.json stays
+            # immutable and never invalidates preview/history manifest hashes.
+            save(stamps_file, stamps)
         return output, dict(enabled=True, mode='online', cache_hit=True, **saved['online_lora']['summary'])
     targets = {name: dict(shape=spec['weight_shape']) for name, spec in manifest['linears'].items()}
     groups, skipped = {}, []

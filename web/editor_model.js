@@ -1,15 +1,38 @@
-import {hasTextData, readTextProject, isText, trimText, assertUnlocked, changeText} from './editor_text_model.js';
+import {hasTextData, readTextProject, isText, trimText, assertUnlocked, changeText} from './editor_text_model.js?v=20261210-v72';
 // Immutable editor records and frame arithmetic; usable without a browser.
-import {pictureFields, pictureEditor} from './editor_picture_fields.js';
+import {pictureFields, pictureEditor} from './editor_picture_fields.js?v=20261210-v72';
 import {markerFields} from './editor_transport_model.js';
-import {audioClipFields, audioTrackFields, normalizeAudioEdits, splitAudioFields} from './editor_audio_model.js';
-import {speedRange, parseSpeedData, validateSpeedPair, sourceFrame, speedEdited, trimSpeed, splitSpeed, connectSpeedOperations} from './editor_speed_model.js';
+import {audioClipFields, audioTrackFields, normalizeAudioEdits, splitAudioFields} from './editor_audio_model.js?v=20261210-v72';
+import {speedRange, parseSpeedData, validateSpeedPair, sourceFrame, speedEdited, trimSpeed, splitSpeed, connectSpeedOperations} from './editor_speed_model.js?v=20261210-v72';
 export const VERSION = 1;
 export const FPS = 24;
+export const MAX_VIDEO_TRACKS = 5;
+export const MAX_AUDIO_TRACKS = 5;
 // followSeconds mirrors chain_plan.MIN_PART_SECONDS: a part that continues another is at least this long.
 export const RULES = Object.freeze({maxSeconds: 15, singleSeconds: 30, minSeconds: 2, tailSeconds: 5, followSeconds: 10,
     step: 17, first: 5, overlap: 22,
-    maxTracks: 3, maxClips: 500, maxText: 8000, maxParts: 5});
+    maxVideoTracks: MAX_VIDEO_TRACKS, maxAudioTracks: MAX_AUDIO_TRACKS,
+    maxTracks: MAX_VIDEO_TRACKS + MAX_AUDIO_TRACKS, maxClips: 500, maxText: 8000, maxParts: 50});
+const VIDEO_TRACK = /^v([1-9]\d*)$/;
+const AUDIO_TRACK = /^a([1-9]\d*)$/;
+export const isVideoTrackId = id => typeof id === 'string' && VIDEO_TRACK.test(id);
+export const isAudioTrackId = id => typeof id === 'string' && AUDIO_TRACK.test(id);
+export const trackNumber = id => {
+    const match = typeof id === 'string' && /^[va]([1-9]\d*)$/.exec(id);
+    return match ? Number(match[1]) : 0;
+};
+export function trackSortKey(track) {
+    const id = typeof track === 'string' ? track : track?.id;
+    if (isVideoTrackId(id)) return [0, trackNumber(id)];
+    if (isAudioTrackId(id)) return [1, trackNumber(id)];
+    if (id === 't1') return [2, 1];
+    if (id === 's1') return [3, 1];
+    return [9, 0];
+}
+export function compareTracks(a, b) {
+    const ka = trackSortKey(a), kb = trackSortKey(b);
+    return ka[0] - kb[0] || ka[1] - kb[1];
+}
 // Slice and bound user text by Unicode code points, never UTF-16 halves.
 export const truncateText = (text, limit) => Array.from(text).slice(0, limit).join('');
 export const copyName = (name, suffix) => truncateText(name, RULES.maxText - Array.from(suffix).length) + suffix;
@@ -66,7 +89,7 @@ function pictureFit(value) {
 }
 // Follow only the transition from no real video to a first real video.
 function followFirstSize(record, width, height) {
-    if (record.size_mode !== 'fixed' && !trackBy(record, 'v1').clips.some(clip => clip.source)
+    if (record.size_mode !== 'fixed' && !record.tracks.some(track => track.kind === 'video' && track.clips.some(clip => clip.source))
         && whole(width, 2, 8193) && whole(height, 2, 8193)) {
         record.width = Math.floor(width / 2) * 2; record.height = Math.floor(height / 2) * 2;
     }
@@ -104,19 +127,67 @@ export function setFlag(record, key, value) {
     if (JSON.stringify(next.settings) !== JSON.stringify(record.settings)) next.keep_empty = true;
     return parse(next);
 }
-export function addAudioTrack(record) {
-    const next = serialize(record);
-    check(!next.tracks.some(track => track.id === 'a2'), 'track');
-    next.tracks.push({id: 'a2', kind: 'audio', clips: []});
+export function setSettings(record, delta) {
+    check(object(delta), 'settings');
+    const next = serialize(record), settings = {...(next.settings || {}), ...delta};
+    next.settings = Object.keys(settings).length ? settings : null;
+    if (JSON.stringify(next.settings) !== JSON.stringify(record.settings)) next.keep_empty = true;
     return parse(next);
 }
-export function removeAudioTrack(record) {
-    const next = serialize(record), track = trackBy(next, 'a2');
+function nextTrackId(record, kind) {
+    const prefix = kind === 'video' ? 'v' : 'a';
+    const limit = kind === 'video' ? MAX_VIDEO_TRACKS : MAX_AUDIO_TRACKS;
+    const used = new Set(record.tracks.filter(track => track.kind === kind).map(track => track.id));
+    for (let n = 2; n <= limit; n++) {
+        const id = `${prefix}${n}`;
+        if (!used.has(id)) return id;
+    }
+    return null;
+}
+export function addVideoTrack(record) {
+    const next = serialize(record), id = nextTrackId(next, 'video');
+    check(id !== null, 'track');
+    next.tracks.push({id, kind: 'video', clips: []});
+    next.tracks.sort(compareTracks);
+    return parse(next);
+}
+export function removeVideoTrack(record, id = null) {
+    const next = serialize(record);
+    const targetId = id ?? next.tracks.filter(track => track.kind === 'video' && track.id !== 'v1').at(-1)?.id;
+    check(targetId && targetId !== 'v1' && isVideoTrackId(targetId), 'track');
+    const track = trackBy(next, targetId);
+    check(!track.locked, 'locked');
     busy(track.clips);
     const removed = new Set(track.clips.map(clip => clip.id));
-    next.tracks = next.tracks.filter(track => track.id !== 'a2');
-    for (const clip of all(next)) if (removed.has(clip.link)) clip.link = null;
+    if (removed.size) detachAttempt(next, [...removed]);
+    next.tracks = next.tracks.filter(row => row.id !== targetId);
+    for (const clip of all(next)) {
+        if (removed.has(clip.link)) clip.link = null;
+        if (removed.has(clip.detached_from)) delete clip.detached_from;
+    }
+    return finish(next);
+}
+export function addAudioTrack(record) {
+    const next = serialize(record), id = nextTrackId(next, 'audio');
+    check(id !== null, 'track');
+    next.tracks.push({id, kind: 'audio', clips: []});
+    next.tracks.sort(compareTracks);
     return parse(next);
+}
+export function removeAudioTrack(record, id = null) {
+    const next = serialize(record);
+    const targetId = id ?? next.tracks.filter(track => track.kind === 'audio' && track.id !== 'a1').at(-1)?.id;
+    check(targetId && targetId !== 'a1' && isAudioTrackId(targetId), 'track');
+    const track = trackBy(next, targetId);
+    check(!track.locked, 'locked');
+    busy(track.clips);
+    const removed = new Set(track.clips.map(clip => clip.id));
+    if (removed.size) detachAttempt(next, [...removed]);
+    next.tracks = next.tracks.filter(row => row.id !== targetId);
+    for (const clip of all(next)) {
+        if (removed.has(clip.link)) { clip.detached_from = clip.link; clip.link = null; }
+    }
+    return finish(next);
 }
 export function parse(value) {
     check(object(value), 'invalid', 'not a project');
@@ -132,10 +203,25 @@ export function parse(value) {
     const settings = jsonData(value.settings);
     check(JSON.stringify(settings).length <= 1024 * 1024, 'settings');
     check(Array.isArray(value.tracks) && value.tracks.length >= 2 && value.tracks.length <= RULES.maxTracks, 'track');
-    const ids = new Set();
-    const tracks = value.tracks.map((raw, index) => {
-        const id = ['v1', 'a1', 'a2'][index], kind = index === 0 ? 'video' : 'audio';
-        check(object(raw) && raw.id === id && raw.kind === kind, 'track');
+    const ids = new Set(), seenTracks = new Set();
+    let seenAudio = false, videoCount = 0, audioCount = 0, prevNum = 0;
+    const tracks = value.tracks.map(raw => {
+        check(object(raw) && typeof raw.id === 'string' && !seenTracks.has(raw.id), 'track');
+        const kind = raw.kind;
+        if (kind === 'video') {
+            check(!seenAudio && isVideoTrackId(raw.id), 'track');
+            const num = trackNumber(raw.id);
+            check(num >= 1 && num <= MAX_VIDEO_TRACKS && (videoCount ? num > prevNum : num === 1), 'track');
+            prevNum = num; videoCount++;
+        } else if (kind === 'audio') {
+            check(isAudioTrackId(raw.id), 'track');
+            const num = trackNumber(raw.id);
+            if (!seenAudio) { check(videoCount >= 1 && num === 1, 'track'); seenAudio = true; prevNum = 0; }
+            check(num >= 1 && num <= MAX_AUDIO_TRACKS && num > prevNum, 'track');
+            prevNum = num; audioCount++;
+        } else reject('track');
+        seenTracks.add(raw.id);
+        const id = raw.id;
         check(Array.isArray(raw.clips) && raw.clips.length <= RULES.maxClips, 'track');
         let boundary = 0;
         const clips = raw.clips.map(item => {
@@ -184,6 +270,7 @@ export function parse(value) {
         });
         return {id, kind, clips, ...audioTrackFields(raw)};
     });
+    check(videoCount >= 1 && videoCount <= MAX_VIDEO_TRACKS && audioCount >= 1 && audioCount <= MAX_AUDIO_TRACKS, 'track');
     const byId = new Map(tracks.flatMap(track => track.clips.map(clip => [clip.id, {clip, track}])));
     for (const {clip, track} of byId.values()) if (clip.link) {
         const mate = byId.get(clip.link);
@@ -221,8 +308,9 @@ export function serialize(record) {
     const value = JSON.parse(JSON.stringify(parse(record)));
     if (value.size_mode === 'first') delete value.size_mode;
     for (const tracks of [value.tracks, ...(value.replacements || []).flatMap(tx => [tx.originals, tx.clips])])
-        for (const clip of tracks[0].clips) for (const item of [clip, ...clip.versions])
-            if (item.fit === 'cover') delete item.fit;
+        for (const track of tracks) if (track.kind === 'video')
+            for (const clip of track.clips) for (const item of [clip, ...clip.versions])
+                if (item.fit === 'cover') delete item.fit;
     return value;
 }
 export const duration = record => Math.max(0, ...all(record).map(end));
@@ -276,6 +364,7 @@ export const secondsLabel = frames => { check(whole(frames), 'range'); return St
 const copy = record => JSON.parse(JSON.stringify(parse(record)));
 function finish(record) {
     normalizeAudioEdits(record);
+    record.tracks.sort(compareTracks);
     for (const track of record.tracks) track.clips.sort((a, b) => a.start - b.start);
     // Track presence is an edit in its own right, including an empty a2.
     if (record.replacements) {
@@ -300,7 +389,7 @@ function finish(record) {
                 const media = c => [c.start, c.frames, c.in, c.length, c.link, c.source, c.versions, c.splice];
                 return tx.originals.every(t => t.clips.every(c => { const visible = find(record, c.id); return visible?.part === tx.part && visible.pending && visible.job === job && JSON.stringify(media(visible)) === JSON.stringify(media(c)); }));
             }
-            tx.clips = record.tracks.slice(0, 2).map(t => ({...t, clips: t.clips.filter(c => c.part === tx.part)}));
+            tx.clips = [trackBy(record, 'v1'), trackBy(record, 'a1')].map(t => ({...t, clips: t.clips.filter(c => c.part === tx.part)}));
             return tx.clips.every(t => t.clips.length) && tx.clips.some(t => t.clips.some(c => c.pending));
         });
         if (!record.replacements.length) delete record.replacements;
@@ -326,7 +415,17 @@ function rollback(record, id, pending, reason = null) {
     return finish(next);
 }
 function audioTrack(record, id = 'a1') {
-    if (!record.tracks.some(track => track.id === id)) record.tracks.push({id, kind: 'audio', clips: []});
+    if (!record.tracks.some(track => track.id === id)) {
+        record.tracks.push({id, kind: 'audio', clips: []});
+        record.tracks.sort(compareTracks);
+    }
+    return trackBy(record, id);
+}
+function videoTrack(record, id = 'v1') {
+    if (!record.tracks.some(track => track.id === id)) {
+        record.tracks.push({id, kind: 'video', clips: []});
+        record.tracks.sort(compareTracks);
+    }
     return trackBy(record, id);
 }
 const freshId = record => `c${++record.serial}`;
@@ -438,8 +537,12 @@ function makeRightEdgeRoom(record, id, frames, options) {
 function sourceAudioTrack(record, start, frames, allowRoom = false) {
     // Keep a free lane when possible; otherwise only later starts can yield.
     if (allowRoom) try { return sourceAudioTrack(record, start, frames); } catch (error) { if (error.code !== 'audio_full') throw error; }
-    for (const id of ['a1', 'a2']) {
+    const candidates = record.tracks.filter(row => row.kind === 'audio').map(row => row.id);
+    const nextId = nextTrackId(record, 'audio');
+    if (nextId) candidates.push(nextId);
+    for (const id of candidates) {
         const track = record.tracks.find(row => row.id === id);
+        if (track?.locked) continue;
         if (!track || !track.clips.some(clip => (!allowRoom || clip.start < start) && overlaps(clip, start, frames))) return audioTrack(record, id);
     }
     throw new EditError('audio_full');
@@ -459,11 +562,24 @@ export function insertSource(record, {source, frames, hasVideo, hasAudio, width,
     const words = hasVideo && typeof text === 'string' && validText(text.trim()) ? text.trim() : '';
     const next = copy(record);
     if (hasVideo) followFirstSize(next, width, height);
+    const explicitVideoTrack = hasVideo && targetTrack !== undefined;
     const explicitAudioTrack = !hasVideo && targetTrack !== undefined;
-    if (explicitAudioTrack) check(['a1', 'a2'].includes(targetTrack), 'track');
-    let track = explicitAudioTrack ? audioTrack(next, targetTrack) : trackBy(next, hasVideo ? 'v1' : 'a1');
-    if (!hasVideo && !explicitAudioTrack && track.clips.some(clip => overlaps(clip, position, frames))) track = audioTrack(next, 'a2');
-    check(!explicitAudioTrack || !track.locked, 'locked');
+    if (explicitVideoTrack) check(isVideoTrackId(targetTrack) && trackNumber(targetTrack) <= MAX_VIDEO_TRACKS, 'track');
+    if (explicitAudioTrack) check(isAudioTrackId(targetTrack) && trackNumber(targetTrack) <= MAX_AUDIO_TRACKS, 'track');
+    let track = explicitVideoTrack ? videoTrack(next, targetTrack)
+        : explicitAudioTrack ? audioTrack(next, targetTrack)
+            : trackBy(next, hasVideo ? 'v1' : 'a1');
+    if (!hasVideo && !explicitAudioTrack && (track.locked || track.clips.some(clip => overlaps(clip, position, frames)))) {
+        const audioLanes = next.tracks.filter(row => row.kind === 'audio').map(row => row.id);
+        const spare = nextTrackId(next, 'audio');
+        if (spare) audioLanes.push(spare);
+        const free = audioLanes.find(id => {
+            const row = next.tracks.find(item => item.id === id);
+            return !row?.locked && (!row || !row.clips.some(clip => overlaps(clip, position, frames)));
+        });
+        if (free) track = audioTrack(next, free);
+    }
+    check(!track.locked, 'locked');
     const start = insertionAt(next, track.id, position);
     const available = hasVideo && hasAudio ? copy(makeRoom(next, start, frames, {tracks: [track.id]})) : null;
     const sound = available ? audioTrack(next, sourceAudioTrack(available, start, frames, true).id) : null;
@@ -485,12 +601,20 @@ export function move(record, id, start, {targetTrack} = {}) {
     check(whole(start), 'range'); const selected = pair(record, id); check(selected.length, 'missing'); busy(selected);
     const next = copy(record), ids = new Set(selected.map(clip => clip.id));
     const clips = all(next).filter(clip => ids.has(clip.id)), primary = clips[0];
-    let track = trackOf(next, primary.id);
-    // Only independent audio changes rows; linked pairs keep automatic routing.
-    if (clips.length === 1 && track.kind === 'audio' && targetTrack !== undefined) {
-        check(['a1', 'a2'].includes(targetTrack), 'track');
+    const originTrack = trackOf(next, primary.id);
+    let track = originTrack;
+    if (track.kind === 'video' && targetTrack !== undefined && targetTrack !== track.id) {
+        check(isVideoTrackId(targetTrack) && trackNumber(targetTrack) <= MAX_VIDEO_TRACKS && next.tracks.some(row => row.id === targetTrack), 'track');
+        check(Boolean(primary.source) && !primary.pending, 'unsupported');
+        assertUnlocked(record, [...ids]);
+        track = trackBy(next, targetTrack);
+        check(!track.locked, 'locked');
+        delete primary.follows;
+        for (const later of originTrack.clips) if (later.follows === primary.id) delete later.follows;
+    } else if (clips.length === 1 && track.kind === 'audio' && targetTrack !== undefined) {
+        check(isAudioTrackId(targetTrack) && trackNumber(targetTrack) <= MAX_AUDIO_TRACKS && next.tracks.some(row => row.id === targetTrack), 'track');
         assertUnlocked(record, [primary.id]);
-        track = audioTrack(next, targetTrack);
+        track = trackBy(next, targetTrack);
         check(!track.locked, 'locked');
     }
     for (const row of next.tracks) row.clips = row.clips.filter(clip => !ids.has(clip.id));
@@ -592,6 +716,47 @@ export function remove(record, ids) {
     const next = copy(record); for (const track of next.tracks) track.clips = track.clips.filter(clip => !selected.has(clip.id));
     return finish(next);
 }
+export function unlink(record, ids) {
+    check(Array.isArray(ids) && ids.length > 0 && ids.every(id => typeof id === 'string'), 'id');
+    const selected = linkedIds(record, ids);
+    const members = all(record).filter(clip => selected.has(clip.id) && clip.link);
+    check(members.length > 0, 'link');
+    assertUnlocked(record, members.map(clip => clip.id));
+    busy(members);
+    const next = copy(record);
+    detachAttempt(next, members.map(clip => clip.id));
+    for (const old of members) {
+        const clip = find(next, old.id);
+        if (!clip?.link) continue;
+        clip.detached_from = clip.link;
+        clip.link = null;
+    }
+    return finish(next);
+}
+export function removeByKind(record, ids, kind) {
+    check(Array.isArray(ids) && ids.length > 0 && ids.every(id => typeof id === 'string'), 'id');
+    check(['video', 'audio'].includes(kind), 'track');
+    const selected = linkedIds(record, ids);
+    const allSelected = all(record).filter(clip => selected.has(clip.id));
+    const targets = allSelected.filter(clip => trackOf(record, clip.id).kind === kind);
+    check(targets.length > 0, 'missing');
+    assertUnlocked(record, allSelected.map(clip => clip.id));
+    busy(allSelected);
+    const targetIds = new Set(targets.map(clip => clip.id));
+    const next = copy(record);
+    detachAttempt(next, [...targetIds]);
+    for (const clip of all(next)) {
+        if (clip.link && targetIds.has(clip.link)) {
+            if (kind === 'audio') clip.detached_from = clip.link;
+            else delete clip.detached_from;
+            clip.link = null;
+        } else if (clip.detached_from && targetIds.has(clip.detached_from) && kind === 'video') {
+            delete clip.detached_from;
+        }
+    }
+    for (const track of next.tracks) track.clips = track.clips.filter(clip => !targetIds.has(clip.id));
+    return finish(next);
+}
 export function closeGap(record, trackId, frame) {
     assertUnlocked(record, trackBy(record, trackId).clips.map(c => c.id));
     check(whole(frame), 'range');
@@ -619,6 +784,7 @@ export function setVolume(record, id, volume) {
 export const rename = (record, name) => finish({...copy(record), name, ...(name !== record.name ? {keep_empty: true} : {})});
 export const setPictureSize = (record, width, height, size_mode = 'fixed') => finish({...copy(record), width, height, size_mode,
     ...(width !== record.width || height !== record.height || size_mode !== record.size_mode ? {keep_empty: true} : {})});
+export const setProjectDimensions = setPictureSize;
 export const setPicture = pictureEditor({copy, trackBy, check, pictureFit, finish});
 export const setPictureFit = (record, id, fit) => setPicture(record, id, {fit: pictureFit(fit)});
 
@@ -801,10 +967,14 @@ export function planRange(record, {start, frames, parts, target = 'both', text =
     check(validText(text), 'text');
     check(typeof maxSeconds === 'number' && Number.isFinite(maxSeconds) && maxSeconds >= RULES.minSeconds, 'range');
     check(target === 'both', 'unsupported');
-    if (!record.tracks.some(track => track.clips.some(clip => overlaps(clip, start, frames)))) frames = Math.max(RULES.minSeconds, Math.round(frames / FPS)) * FPS;
+    if (!record.tracks.some(track => track.clips.some(clip => overlaps(clip, start, frames)))) {
+        const nextClip = trackBy(record, 'v1').clips.filter(clip => clip.start >= start).sort((a, b) => a.start - b.start)[0];
+        const maxRoom = nextClip ? nextClip.start - start : Infinity;
+        frames = Math.min(maxRoom, Math.max(RULES.minSeconds, Math.round(frames / FPS)) * FPS);
+    }
     const videoHits = trackBy(record, 'v1').clips.filter(clip => overlaps(clip, start, frames));
     const audioHits = trackBy(record, 'a1').clips.filter(clip => overlaps(clip, start, frames));
-    const otherHits = record.tracks.find(track => track.id === 'a2')?.clips.filter(clip => overlaps(clip, start, frames)) || [];
+    const otherHits = record.tracks.filter(track => track.kind === 'audio' && track.id !== 'a1').flatMap(track => track.clips.filter(clip => overlaps(clip, start, frames)));
     const hits = [...videoHits, ...audioHits];
     if (hits.length || otherHits.length) {
         check(hits.length > 0, 'unsupported');
@@ -821,14 +991,18 @@ export function planRange(record, {start, frames, parts, target = 'both', text =
     }
     const firstMaximum = videoHits[0]?.start === start && partBefore(record, videoHits[0]) ? maxFollowSeconds : maxSeconds;
     let next = copy(record);
-    const originals = videoHits.length && videoHits.every(c => c.source) ? record.tracks.slice(0, 2).map(t => ({...t, clips: t.clips.filter(c => overlaps(c, start, frames))})) : null;
+    const originals = videoHits.length && videoHits.every(c => c.source) ? [trackBy(record, 'v1'), trackBy(record, 'a1')].map(t => ({...t, clips: t.clips.filter(c => overlaps(c, start, frames))})) : null;
     // A new attempt replaces an abandoned transaction over the same originals.
     if (next.replacements) { next.replacements = next.replacements.filter(tx => !tx.originals.some(t => t.clips.some(c => hits.some(hit => hit.id === c.id)))); if (!next.replacements.length) delete next.replacements; }
     const targetTracks = target === 'both' ? ['v1', 'a1'] : [target === 'video' ? 'v1' : 'a1'];
     const affected = () => targetTracks.flatMap(track => trackBy(next, track).clips.filter(clip => overlaps(clip, start, frames)));
     // A completed segment may be 362 rather than 360 frames. Selecting that
     // entire segment must not round off two frames and become a partial edit.
-    if (!affected().length) frames = Math.max(RULES.minSeconds, Math.round(frames / FPS)) * FPS;
+    if (!affected().length) {
+        const nextClip = trackBy(next, 'v1').clips.filter(clip => clip.start >= start).sort((a, b) => a.start - b.start)[0];
+        const maxRoom = nextClip ? nextClip.start - start : Infinity;
+        frames = Math.min(maxRoom, Math.max(RULES.minSeconds, Math.round(frames / FPS)) * FPS);
+    }
 
     let touched = affected();
     busy(touched);
@@ -898,7 +1072,7 @@ export function planRange(record, {start, frames, parts, target = 'both', text =
     const drawn = trackBy(next, 'v1').clips.filter(clip => clip.part === part).sort((a, b) => a.start - b.start);
     drawn.forEach((clip, index) => { if (index && !clip.source && end(drawn[index - 1]) === clip.start) clip.follows = drawn[index - 1].id; });
     if (originals) {
-        const clips = next.tracks.slice(0, 2).map(t => ({...t, clips: t.clips.filter(c => c.part === part)}));
+        const clips = [trackBy(next, 'v1'), trackBy(next, 'a1')].map(t => ({...t, clips: t.clips.filter(c => c.part === part)}));
         next.replacements = [...(next.replacements || []), {part, originals: structuredClone(originals), clips: structuredClone(clips), rolledBack: false}];
     }
     return finish(next);

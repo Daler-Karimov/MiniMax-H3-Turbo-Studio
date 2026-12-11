@@ -88,7 +88,25 @@ export async function upscaleResult(api, nodeId, result, currentPrompt) {
         ? {output: clone(saved.prompt[2]), workflow: clone(saved.prompt[3]?.extra_pnginfo?.workflow || {})}
         : clone(await currentPrompt());
     if (!snapshot.output?.[nodeId]) throw new Error('missing_node');
-    Object.assign(snapshot.output[nodeId].inputs, {preview: false, refine_from: result.video, force_regenerate: false});
+    const genInputs = snapshot.output[nodeId].inputs;
+    Object.assign(genInputs, {
+        preview: false,
+        refine_from: result.video,
+        force_regenerate: false,
+        continue_from: '',
+        frames: 0,
+        first_frame_reference: false,
+        voice_reference: false,
+        hide_tail: false,
+    });
+    // Second pass reuses the preview's saved media.json, conditioning.pt and first-pass.pt directly;
+    // unlink upstream media/lora/conditioning inputs so unrelated UI state cannot block or alter refinement.
+    delete genInputs.media;
+    delete genInputs.first;
+    delete genInputs.last;
+    delete genInputs.references;
+    delete genInputs.loras;
+    delete genInputs.conditioning;
     const reply = await api.queuePrompt(0, snapshot);
     if (!reply?.prompt_id) throw new Error('submit_failed');
     api.dispatchCustomEvent?.('promptQueued', {number: 0, batchCount: 1});
@@ -150,8 +168,10 @@ export function createStudioQueue(api, nodeId, {random = randomSeed, pollMs = 20
         lastError = error; publish();
     }
     function matches(row) {
-        return row[2]?.[nodeId]?.class_type === 'FreeVideoGenerate'
-            && (!api.clientId || row[3]?.client_id === api.clientId);
+        if (row[2]?.[nodeId]?.class_type !== 'FreeVideoGenerate') return false;
+        if (!api.clientId) return true;
+        const rowClient = row[3]?.client_id || row[3]?.extra_data?.client_id;
+        return !rowClient || rowClient === api.clientId;
     }
     const entry = row => ({id: row[1], inputs: clone(row[2][nodeId].inputs)});
     async function cancel(id) {
@@ -219,6 +239,7 @@ export function createStudioQueue(api, nodeId, {random = randomSeed, pollMs = 20
         finally { session.sending = false; }
     }
     async function readQueue() {
+        const previousRunning = running?.id || null;
         const response = await fetchQueueRead(api, '/queue');
         if (!response.ok) throw new Error('queue_unavailable');
         const queue = await response.json();
@@ -228,6 +249,16 @@ export function createStudioQueue(api, nodeId, {random = randomSeed, pollMs = 20
         outage = null;
         if (isNetworkTypeError(lastError) && !lastError.loopStopped) lastError = null;
         for (const row of [running, ...pending]) if (row) remember(row.id);
+        if (previousRunning && running?.id !== previousRunning && !pending.some(row => row.id === previousRunning)
+            && owned.has(previousRunning) && !delivered.has(previousRunning)) {
+            try {
+                const histResp = await fetchQueueRead(api, '/history/' + encodeURIComponent(previousRunning));
+                if (histResp.ok) {
+                    const history = (await histResp.json())[previousRunning];
+                    if (history?.outputs?.[nodeId]) result(previousRunning, history.outputs[nodeId]);
+                }
+            } catch {}
+        }
         await advanceLoop(); publish();
     }
     function refresh() {

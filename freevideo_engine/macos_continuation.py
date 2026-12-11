@@ -87,7 +87,7 @@ def freeze(request, canvas, sampling, cache, base, artifacts):
             request = dict(encoded.pending(request['source_video'], canvas),
                 **{key: request[key] for key in ('audio_context', 'source_video', 'anchor', 'pictures', 'sound') if key in request})
     if 'tail' in request:
-        return encoded.freeze(request, canvas, sampling['first'], artifacts, base)
+        return encoded.freeze(request, canvas, sampling['first'], artifacts, base, sampling_plan=sampling)
     if 'snapshot' not in request:
         return chain.persist_snapshot(request, artifacts / 'continuation-source.safetensors')
     return request

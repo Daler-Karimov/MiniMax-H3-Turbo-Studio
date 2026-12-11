@@ -52,8 +52,21 @@ def clean_style(raw, kind='text'):
     return result
 
 
+def _track_sort_key(track):
+    tid = track['id']
+    if tid.startswith('v') and tid[1:].isdigit():
+        return (0, int(tid[1:]))
+    if tid.startswith('a') and tid[1:].isdigit():
+        return (1, int(tid[1:]))
+    if tid == 't1':
+        return (2, 1)
+    if tid == 's1':
+        return (3, 1)
+    return (9, 0)
+
+
 def validate_text_project(raw, validate_media):
-    _check(isinstance(raw.get('tracks'), list) and len(raw['tracks']) <= 5)
+    _check(isinstance(raw.get('tracks'), list) and len(raw['tracks']) <= 12)
     media = {k:v for k,v in raw.items() if k != 'subtitle_style'}
     media['tracks'] = [t for t in raw['tracks'] if not is_text_track(t)]
     result = validate_media(media)
@@ -91,7 +104,7 @@ def validate_text_project(raw, validate_media):
         if row['clips']: result['tracks'].append(row)
     style = clean_style(raw.get('subtitle_style',{}),'subtitle')
     if style and any(t['kind'] == 'subtitle' for t in result['tracks']): result['subtitle_style'] = style
-    result['tracks'].sort(key=lambda t: ['v1','a1','a2','t1','s1'].index(t['id']))
+    result['tracks'].sort(key=_track_sort_key)
     return result
 
 

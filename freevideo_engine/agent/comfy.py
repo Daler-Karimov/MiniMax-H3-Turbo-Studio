@@ -121,9 +121,10 @@ class ComfyPort:
     def check(self, spec):
         from .schema import diagnostic, editor_issues
         errors = []
-        names = set(self.folders.get_filename_list('loras')) if spec.get('loras') else set()
+        from ..comfy_assets import match_lora_name
+        raw_names = self.folders.get_filename_list('loras') if spec.get('loras') else ()
         for i, row in enumerate(spec.get('loras', [])):
-            if row['name'] not in names:
+            if match_lora_name(row['name'], raw_names) is None:
                 errors.append(diagnostic('/loras/%d/name' % i, 'an installed LoRA listed by GET /freevideo/agent/v1', row['name']))
         def walk(value, pointer=''):
             if isinstance(value, list):

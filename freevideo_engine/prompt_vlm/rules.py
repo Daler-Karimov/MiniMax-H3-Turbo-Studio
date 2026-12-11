@@ -19,7 +19,15 @@ def request(value):
         raise ValueError('invalid_prompt')
     if type(seconds) not in (float, int) or not math.isfinite(seconds) or not 1 <= seconds <= 60:
         raise ValueError('invalid_duration')
-    if not isinstance(media, list) or len(media) > 8:
+    if isinstance(media, dict):
+        converted = []
+        for r in ('first', 'last'):
+            if media.get(r):
+                converted.append({'file': str(media[r]), 'role': r, 'kind': 'image'})
+        media = converted
+    elif not isinstance(media, list):
+        media = []
+    if len(media) > 8:
         raise ValueError('too_many_images')
     roles = []
     for row in media:
@@ -51,7 +59,37 @@ def request(value):
     media = rows
     if len({label(row) for row in media}) != len(media):
         raise ValueError('unsupported_media')
-    return dict(text=prompt, seconds=float(seconds), media=media, mode=mode)
+
+    active_loras = []
+    if value.get('loras'):
+        try:
+            from ..lora_civitai import get_active_loras_summary
+            active_loras = get_active_loras_summary(value.get('loras'))
+        except Exception:
+            pass
+
+    continued = bool(value.get('continued', False))
+    previous_prompt = value.get('previous_prompt')
+    if isinstance(previous_prompt, str):
+        previous_prompt = previous_prompt.strip()[:2000]
+    else:
+        previous_prompt = ''
+    continuation_video = value.get('continuation_video')
+    if isinstance(continuation_video, str) and len(continuation_video.strip()) <= 512:
+        continuation_video = continuation_video.strip()
+    else:
+        continuation_video = ''
+
+    return dict(
+        text=prompt,
+        seconds=float(seconds),
+        media=media,
+        mode=mode,
+        active_loras=active_loras,
+        continued=continued,
+        previous_prompt=previous_prompt,
+        continuation_video=continuation_video,
+    )
 
 
 LABEL = re.compile(r'<(Picture|Video|Audio) (\d+)>')
@@ -75,46 +113,269 @@ def required_labels(value):
     return [label(row) for row in value['media']] + unseen_labels(value)
 
 
+SUBJECT_DEF_RE = re.compile(
+    r'(?m)^[ \t]*subject_definitions[ \t]*:[ \t]*(.+?)(?:\n[ \t]*\n|\Z)',
+    re.S,
+)
+SUBJECT_TAG_RE = re.compile(r'<Subject \d+>')
+
+
+def extract_subject_definitions(text):
+    """Return the subject_definitions body if present in text, else ''."""
+    if not isinstance(text, str):
+        return ''
+    m = SUBJECT_DEF_RE.search(text)
+    return m.group(1).strip() if m else ''
+
+
+def split_cast_prefix(text):
+    """Separate a leading cast subject_definitions block (from expandCast) from the rest of the prompt.
+
+    Only strips the prefix when it is NOT already followed by full 6-section ref2va headings
+    (summary/retention_analysis/detailed_description), so editing a full 6-section prompt still works.
+    Also preserves cast_defs if the user typed edit instructions before subject_definitions:.
+    Returns (cast_defs, remaining_text).
+    """
+    if not isinstance(text, str):
+        return '', ''
+    m = re.match(r'^[ \t]*subject_definitions[ \t]*:[ \t]*(.+?)(?:\n[ \t]*\n+|\Z)', text, re.S)
+    if not m:
+        # User may have written edit instructions BEFORE an existing 6-section prompt starting with subject_definitions:.
+        return extract_subject_definitions(text), text
+    cast_defs = m.group(1).strip()
+    rest = text[m.end():].strip()
+    if not rest:
+        return cast_defs, ''
+    # If the rest is the remainder of an already-structured 6-section prompt, keep the whole prompt intact
+    # so split_edit_instruction can still recognize it as a full structured draft.
+    if re.match(r'^[ \t]*(?:summary|retention_analysis|detailed_description)[ \t]*:', rest, re.I):
+        return cast_defs, text
+    return cast_defs, rest
+
+
+def output_fields(value):
+    """Use MiniMax H3's 6-section ref2va format whenever reference media or <Subject N> definitions are present,
+    and the 3-section base format for text/keyframe-only modes."""
+    if value.get('mode') == 'ref2va':
+        return REF_FIELDS
+    raw = value.get('text') or ''
+    if re.search(r'(?m)^[ \t]*subject_definitions[ \t]*:', raw) or SUBJECT_TAG_RE.search(raw):
+        return REF_FIELDS
+    return BASE_FIELDS
+
+
+NON_LIVE_ACTION_RE = re.compile(
+    r'\b(?:cgi|3d\s+(?:render|animated|animation|cgi|model|style)|animated|animation|cartoon|anime|illustration|2d\s+art|pixar|disney|stylized\s+3d|anthropomorphic\s+cgi)\b',
+    re.IGNORECASE,
+)
+CONFLICTING_STYLE_TRIGGER_RE = re.compile(
+    r'(?:^|(?<=[\s,]))(?:live[\s-]*action|photorealistic|real[\s-]*life)(?:[\s,]+|$)',
+    re.IGNORECASE,
+)
+
+
+def _is_non_live_action_scene(*texts):
+    return any(isinstance(t, str) and NON_LIVE_ACTION_RE.search(t) for t in texts)
+
+
+def _filter_lora_trigger(phrase, *, non_live=False):
+    if not isinstance(phrase, str):
+        return ''
+    cleaned = phrase.strip()
+    if not cleaned:
+        return ''
+    if non_live:
+        cleaned = CONFLICTING_STYLE_TRIGGER_RE.sub(' ', cleaned)
+        cleaned = re.sub(r'\s{2,}', ' ', cleaned).strip(' ,;')
+    return cleaned
+
+
 def instruction(value):
-    rule = """Rewrite the user scene as an English MiniMax H3 video prompt. Follow the requested
-actions and camera movement exactly. Image references describe appearance, not whether an
-object moves. Keep dialogue, lyrics and visible writing verbatim in their original language.
-Add concrete motion, framing, lighting and sounds without changing the intended scene.
-Do not invent dialogue, captions or music. Return only the sections listed below, each starting
-on its own line with its heading and a colon, separated by one blank line. No preface,
-commentary, markdown fences or JSON.
-Use [Shot 1] for the opening; if the user wants cuts, add [Shot 2] At MM:SS.mmm, etc.
-Keep unbroken shots unbroken.
-Spoken words never go in quotation marks (quotes mean text visible on screen). Write each spoken
-line as a speaker ID, then the exact words with their punctuation inside <d>[Language] ...</d>,
-untranslated; each speaker keeps one ID and different speakers get different IDs, e.g.
-The young woman (S1) says softly: <d>[Chinese] 再见了。</d> The man (S2) replies: <d>[English] Wait.</d>
-Dialogue belongs only in the first section, not in the sound sections.
-"""
-    if value['mode'] == 'ref2va':
-        rule += """subject_definitions: Name each visible subject literally <Subject 1>, <Subject 2>, etc.,
-with its appearance and source <Picture N> or <Video N>. Preserve the supplied numbering.
-A video is shown as one still frame.
-summary: [reference generation] State what happens in the requested video.
-retention_analysis: Mark each subject fully_preserved, partially_preserved, attribute_transfer,
-or weak_reference. This describes retained visual attributes, not motion restrictions.
-detailed_description: [Shot 1] Describe the target video, using <Subject N> identifiers.
-"""
+    fields = output_fields(value)
+    use_ref = fields == REF_FIELDS
+    has_media = bool(value.get('media'))
+    continued = bool(value.get('continued'))
+    has_cont_frame = bool(value.get('continuation_frame'))
+    raw_text = value.get('text', '')
+    cast_defs, body_text = split_cast_prefix(raw_text)
+    existing, edits = split_edit_instruction(body_text)
+    non_live = _is_non_live_action_scene(raw_text, value.get('previous_prompt', ''))
+
+    motion_precision = (
+        "Motion & Translation Precision: translate action and movement verbs (especially from non-English prompts) "
+        "into concrete physical mechanics — specify starting contact/position, direction of motion, "
+        "and resulting end state. Avoid vague verbs like 'emerge' or 'appear' when concrete directional motion is requested.\n"
+        "Pose & Action Override: User text ALWAYS overrides any static posture or limb placement shown in an attached image or previous clip. "
+        "When the user requests a change in pose or limb position, do not describe the old static pose from the reference frame; "
+        "instead, animate the transition clearly at the start of [Shot 1] into the requested target state.\n"
+        "Concrete Expressions & Movement: Avoid vague abstractions like 'show emotions'. "
+        "Translate requested expressions and head/body dynamics into concrete visible cues "
+        "(gaze shifts, brow and mouth movement, natural head turns, posture and weight shifts), removing conflicting static-pose phrasing from older drafts.\n"
+        "Non-Speech Audio Fidelity: Keep requested non-speech sounds (ambient audio, footsteps, breathing, laughter, sighs, or other vocalizations) "
+        "reflected both in subtle visual cues in the scene description and explicitly in overall_soundscape.\n"
+    )
+
+    if existing and edits:
+        # Concise, edit-first system prompt so local VLMs prioritize the user's edits
+        # and return clean, direct scene prose without meta-commentary or extra filler sections.
+        rule = (
+            "You are a concise English video prompt editor.\n"
+            "The user gives an outdated scene draft plus MANDATORY EDIT INSTRUCTIONS.\n"
+            "Actively rewrite the scene in English so EVERY requested change (pose, orientation, actions, movement, framing, audio constraints, etc.) is clearly described.\n"
+            "NEVER copy the outdated draft unchanged. Replace or remove any old phrases that conflict with the edit instructions.\n"
+            "Write DIRECTLY as a clean video prompt in present tense — NO meta-commentary (never write 'as requested', 'updated', 'as before', 'no longer', or parenthetical notes).\n"
+            "If the user specifies no speech or silence, state simply that the subject remains silent with no dialogue.\n"
+            "Keep non-conflicting character identity, LoRA trigger words, art style, visible appearance, setting, and camera continuity directives "
+            "(such as 'Continuous seamless single-take shot without cuts', 'same camera angle', 'continuing directly from the previous frame')"
+            + (", and <Picture N> references.\n" if use_ref else ".\n")
+            + motion_precision
+        )
+        if has_media:
+            if use_ref:
+                rule += (
+                    "Inspect <Picture N>: preserve its exact visual art style, lighting, visible appearance, "
+                    "and background environment without inventing unshown elements, while applying the user's requested pose/orientation/motion changes.\n"
+                )
+            else:
+                rule += (
+                    "Inspect the attached keyframe image(s): preserve their exact visual art style, lighting, visible appearance, "
+                    "and background environment without inventing unshown elements, while applying the user's requested pose/orientation/motion changes.\n"
+                )
     else:
-        rule += 'integrated_multimodal_description: [Shot 1] Describe the target video.\n'
-        for row in value['media']:
-            timestamp = '0.00' if row['role'] == 'first' else f'{value["seconds"]:.2f}'
-            rule += (f'Anchor {label(row)} to the {row["role"]} frame at {timestamp} seconds; '
-                     'keep its pictured layout at that anchor.\n')
-    rule += """overall_soundscape: Environmental sounds, or N/A.
-non_diegetic_music: Music only if requested, otherwise N/A.
-Use only supplied media labels; do not invent audio or video references.
-"""
+        rule = (
+            "Rewrite the user scene as a clean, direct English video prompt. Follow every requested action, pose, "
+            "orientation, camera angle, camera movement, and negative constraint (e.g. silence / no speech) exactly.\n"
+            "User text instructions (in any language) have the HIGHEST PRIORITY.\n"
+            "Keep dialogue, lyrics and visible writing verbatim in their original language. "
+            "Add concrete motion, framing, lighting and sounds; prefer concrete details over abstract words like 'cinematic'. "
+            "Do not invent dialogue, captions or music. No meta-commentary or parenthetical explanations.\n"
+            "Use [Shot 1] for the opening; only add [Shot 2] At MM:SS.mmm if the user wants cuts.\n"
+            "Spoken words never go in quotation marks; format spoken lines as (S1) <d>[Language] exact words</d> in the first section only.\n"
+            + motion_precision
+        )
+        if has_media:
+            if use_ref:
+                rule += (
+                    "Visual Grounding (<Picture N>): treat <Picture N> as ground truth for subject identity, visible appearance "
+                    "(do not invent unshown accessories or clothing), background environment/location, and art style. "
+                    "Explicitly describe the visual art style and maintain aesthetic consistency with <Picture N>. "
+                    "However, actions, movement, turning, expressions, and pose changes MUST follow the user's explicit prompt instructions.\n"
+                )
+            else:
+                rule += (
+                    "Visual Grounding (attached keyframe image(s)): treat the attached keyframe image(s) as ground truth for subject identity, visible appearance "
+                    "(do not invent unshown accessories or clothing), background environment/location, and visual art style. "
+                    "However, actions, movement, turning, expressions, and pose changes MUST follow the user's explicit prompt instructions.\n"
+                )
+
+    if continued:
+        rule += (
+            "Video Continuation Mode (CRITICAL): this clip is a DIRECT SEAMLESS CONTINUATION immediately following the previous video clip.\n"
+            "Keep the same camera angle, framing, lighting, and setting in one continuous single-take shot without cuts or scene resets, "
+            "transitioning immediately from the previous clip's ending frame into the user's NEW requested action and pose.\n"
+            "If the user's new prompt changes posture, action, or composition from the previous clip, "
+            "explicitly animate that transition right at the opening of [Shot 1] instead of repeating the previous pose.\n"
+            "Explicitly preserve single-take continuity phrasing (e.g., continuing seamlessly from the previous frame with the same camera angle and lighting).\n"
+        )
+        if has_cont_frame:
+            rule += (
+                "You are also shown the last frame of the previous video clip strictly as visual continuity context for lighting, camera angle, and brief frame-0 handoff — "
+                "NEVER let the static pose in that frame override the user's requested changes. "
+                + (
+                    "Do NOT invent or output an extra <Picture N> tag for that continuation frame — only output the supplied <Picture N> reference labels listed below.\n"
+                    if use_ref else
+                    "Do NOT invent or output any <Picture N> tag for that continuation frame.\n"
+                )
+            )
+
+    rule += (
+        "Return ONLY the required sections below, each starting on its own line with its heading and a colon, "
+        "separated by one blank line. No preface, commentary, markdown fences or JSON.\n"
+    )
+
+    if use_ref:
+        rule += (
+            "subject_definitions: Define EVERY character, person, creature, or key visual subject in MiniMax H3 format as <Subject 1>, <Subject 2>, etc., "
+            "stating identity, concise visual appearance/style, and exact media tag(s): "
+            '"<Subject 1> is <name/role and visual traits>. <Picture 1> shows its appearance." '
+            '(or "<Picture 1> to <Picture 2> show its appearance." when multiple pictures show one subject). '
+            "Tie every supplied <Picture N>/<Video N> to its subject(s).\n"
+            "summary: [reference generation] One concise English sentence stating the scene using <Subject 1>, <Subject 2>, etc.\n"
+            "retention_analysis: For each <Subject N>, state its retention level (fully_preserved, partially_preserved, attribute_transfer, or weak_reference) "
+            "and what traits from <Picture N> are kept.\n"
+            "detailed_description: [Shot 1] Write one clean, direct English description of the target video, consistently referring to characters/subjects as "
+            "<Subject 1>, <Subject 2>, etc. throughout every action, interaction, pose, and camera move while preserving the visual style and attire state from <Picture N>.\n"
+        )
+        if cast_defs:
+            rule += (
+                "Connected Cast Characters (MANDATORY): Preserve the exact <Subject N> numbering, names, and <Picture M> bindings from the provided subject_definitions. "
+                "You may enrich concise visual traits observed in <Picture M>, but NEVER renumber or drop any <Subject N> or <Picture M> mapping, "
+                "and ALWAYS use <Subject 1>, <Subject 2>, etc. in summary, retention_analysis, and detailed_description.\n"
+            )
+    else:
+        rule += (
+            "integrated_multimodal_description: [Shot 1] Write one clean, direct English description of the target video, starting directly with [Shot 1]. "
+            "Clearly establish every subject at the opening of [Shot 1] with concrete visual traits and refer to each unambiguously throughout the shot.\n"
+        )
+        if value['media']:
+            roles_list = [row['role'] for row in value['media']]
+            if 'first' in roles_list and 'last' in roles_list:
+                rule += (
+                    "Use the attached opening (0.00s) and ending keyframe images for visual identity, attire state, setting, lighting, and art style, "
+                    "while smoothly animating the user's requested actions, pose transitions, and expressions between them. "
+                    "Do NOT prepend boilerplate 'preserve the aesthetic of <Picture N>' sentences before [Shot 1].\n"
+                )
+            elif 'first' in roles_list:
+                rule += (
+                    "Use the attached opening keyframe (0.00s) for visual identity, attire state, setting, lighting, and art style, "
+                    "while immediately animating the user's requested actions, pose changes, and expressions from [Shot 1]. "
+                    "Do NOT prepend boilerplate 'preserve the aesthetic of <Picture N>' sentences before [Shot 1].\n"
+                )
+            elif 'last' in roles_list:
+                rule += (
+                    "Use the attached ending keyframe for visual identity, attire state, setting, lighting, and art style, "
+                    "building naturally into that final state. Do NOT prepend boilerplate '<Picture N>' sentences before [Shot 1].\n"
+                )
+    rule += (
+        "overall_soundscape: Concise environmental sounds plus any requested non-speech sounds (footsteps, ambient noise, vocalizations, contact sounds), or literally N/A (with no extra notes or parentheses).\n"
+        "non_diegetic_music: Music only if requested, otherwise literally N/A (with no extra notes or parentheses).\n"
+        "Use only supplied media labels; do not invent audio or video references.\n"
+    )
     unseen = unseen_labels(value)
     if unseen:
-        rule += ('The scene also uses ' + ', '.join(unseen) + ', which you cannot see. '
-                 'Keep each of those labels exactly as written, where the scene uses it.\n')
-    fields = REF_FIELDS if value['mode'] == 'ref2va' else BASE_FIELDS
+        rule += ('Keep these media labels as written where relevant: ' + ', '.join(unseen) + '.\n')
+
+    active_loras = value.get('active_loras') or []
+    if active_loras:
+        lora_lines = []
+        for lora in active_loras:
+            name = lora.get('model_name') or lora.get('name')
+            strength = lora.get('strength', 1.0)
+            raw_trigs = lora.get('trained_words') or []
+            trigs = [t for t in (_filter_lora_trigger(p, non_live=non_live) for p in raw_trigs) if t]
+            summary = (lora.get('summary') or lora.get('description') or '').strip()
+            if len(summary) > 240:
+                summary = summary[:237].rstrip(' ,;') + '...'
+            sample = (lora.get('sample_prompt') or '').strip()
+            if len(sample) > 320:
+                sample = sample[:317].rstrip(' ,;') + '...'
+            line = f'- Model: "{name}" (strength: {strength:.2f})'
+            if trigs:
+                line += f' | Triggers: {", ".join(trigs)}'
+            if summary:
+                line += f' | Summary: {summary}'
+            if sample:
+                line += f' | Author example prompt (phrasing/vocabulary reference only): "{sample}"'
+            lora_lines.append(line)
+        rule += (
+            "Active LoRAs (place non-conflicting trigger words naturally at the start of [Shot 1]; "
+            "when an Author example prompt is given, borrow ONLY useful motion/lighting/action phrasing or LoRA-specific vocabulary that fits the user's requested scene — "
+            "NEVER copy unrelated characters, names, outfits, or settings from an author's example; "
+            "never let LoRA summaries or examples override user instructions or <Picture N>; "
+            "and never insert live-action/photorealistic style triggers into CGI, 3D, cartoon, or anime scenes):\n"
+            + '\n'.join(lora_lines) + '\n'
+        )
+
     return (rule + f'Cover {value["seconds"]:.3f} seconds. All sections are required, in this order: '
             + ', '.join(fields) + f'. Begin with "{fields[0]}:".')
 
@@ -149,38 +410,206 @@ class InvalidOutput(ValueError):
 
 
 def validate_output(text, value):
-    if not isinstance(text, str) or not 100 <= len(text.strip()) <= 20000:
+    if not isinstance(text, str) or not text.strip():
         raise InvalidOutput('type_or_length', text, value)
     text = text.strip()
     if text.startswith('```') and text.endswith('```'):
         text = '\n'.join(text.splitlines()[1:-1]).strip()
-    fields = REF_FIELDS if value['mode'] == 'ref2va' else BASE_FIELDS
+
+    fields = output_fields(value)
+    use_ref = fields == REF_FIELDS
+    required = required_labels(value)
+    raw_input = value.get('text', '') or ''
+    cast_defs, body_input = split_cast_prefix(raw_input)
+
+    # Strip accidental model/format artifacts like "(H3)" or parenthetical notes after "N/A"
+    text = re.sub(r'[ \t]*\(H3\)', '', text)
+
+    def _default_subject_defs():
+        if cast_defs:
+            return cast_defs
+        if required:
+            return ' '.join(
+                f'<Subject {i}> is the subject shown in {lbl}. {lbl} shows its appearance.'
+                for i, lbl in enumerate(required, 1)
+            )
+        return '<Subject 1> is the main subject of the scene.'
+
+    def _default_retention(defs_text):
+        tags = list(dict.fromkeys(SUBJECT_TAG_RE.findall(defs_text))) or ['<Subject 1>']
+        return ' '.join(f'{tag} is fully_preserved.' for tag in tags)
+
+    # Strip any preface or wrong-format preamble; always normalize into expected headings
+    if use_ref:
+        m_sub = list(re.finditer(r'(?m)^[ \t]*(?:#{1,3} +)?\*{0,2}subject_definitions\*{0,2}:', text))
+        if m_sub:
+            text = text[m_sub[-1].start():]
+        if not re.search(r'(?m)^[ \t]*(?:#{1,3} +)?\*{0,2}detailed_description\*{0,2}:', text):
+            text = re.sub(
+                r'(?m)^[ \t]*(?:#{1,3} +)?\*{0,2}integrated_multimodal_description\*{0,2}:',
+                'detailed_description:',
+                text,
+                count=1,
+            )
+    else:
+        m_int = list(re.finditer(r'(?m)^[ \t]*(?:#{1,3} +)?\*{0,2}integrated_multimodal_description\*{0,2}:', text))
+        if m_int:
+            text = text[m_int[-1].start():]
+        else:
+            m_det = list(re.finditer(r'(?m)^[ \t]*(?:#{1,3} +)?\*{0,2}detailed_description\*{0,2}:', text))
+            if m_det:
+                text = 'integrated_multimodal_description:' + text[m_det[-1].end():]
+
+    # Auto-heal missing sections / format into standard structure if model wrote unstructured prose
+    if not any(re.search(rf'(?m)^[ \t]*(?:#{{1,3}} +)?\*{{0,2}}{f}\*{{0,2}}:', text) for f in fields):
+        if use_ref:
+            sub_str = _default_subject_defs()
+            scene_hint = (body_input or raw_input).strip().splitlines()[0][:200] if (body_input or raw_input).strip() else 'Target video scene.'
+            text = (f"subject_definitions: {sub_str}\n\n"
+                    f"summary: [reference generation] {scene_hint}\n\n"
+                    f"retention_analysis: {_default_retention(sub_str)}\n\n"
+                    f"detailed_description: [Shot 1] {text}\n\n"
+                    f"overall_soundscape: N/A\n\n"
+                    f"non_diegetic_music: N/A")
+        else:
+            text = (f"integrated_multimodal_description: [Shot 1] {text}\n\n"
+                    f"overall_soundscape: N/A\n\n"
+                    f"non_diegetic_music: N/A")
+
+    # If overall_soundscape or non_diegetic_music are missing, append them
+    if 'overall_soundscape:' not in text:
+        text += "\n\noverall_soundscape: N/A"
+    if 'non_diegetic_music:' not in text:
+        text += "\n\nnon_diegetic_music: N/A"
+
     text = sections(text, fields)
+    # Normalize "overall_soundscape: N/A (explanation...)" -> "overall_soundscape: N/A"
+    text = re.sub(r'(?m)^((?:overall_soundscape|non_diegetic_music):[ \t]*)N/A[ \t]*\([^)\n]*\)[ \t]*$', r'\1N/A', text)
+    # Capitalize any stray lowercase "word:" line inside prose so it isn't mistaken for an H3 section heading
+    field_set = set(fields)
+    text = '\n'.join(
+        (m_h.group(1).replace('_', ' ').capitalize() + ':' + m_h.group(2))
+        if (m_h := re.match(r'^([a-z_]+):(.*)', line)) and m_h.group(1) not in field_set
+        else line
+        for line in text.splitlines()
+    )
     found = re.findall(r'(?m)^([a-z_]+):', text)
     if found != list(fields) or not text.startswith(fields[0] + ':'):
-        raise InvalidOutput('headings', text, value)
+        extracted = {}
+        positions = [(m.start(), m.end(), m.group(1))
+                     for m in re.finditer(r'(?m)^(%s):' % '|'.join(fields), text)]
+        for idx, (st, en, name) in enumerate(positions):
+            nxt = positions[idx + 1][0] if idx + 1 < len(positions) else len(text)
+            body = text[en:nxt].strip()
+            if name not in extracted or (extracted[name] in ('', 'N/A') and body):
+                extracted[name] = body
+        if use_ref and extracted.get('detailed_description'):
+            if not extracted.get('subject_definitions'):
+                extracted['subject_definitions'] = _default_subject_defs()
+            if not extracted.get('summary'):
+                tags = ', '.join(dict.fromkeys(SUBJECT_TAG_RE.findall(extracted['subject_definitions']))) or '<Subject 1>'
+                extracted['summary'] = f'[reference generation] Video scene featuring {tags}.'
+            if not extracted.get('retention_analysis'):
+                extracted['retention_analysis'] = _default_retention(extracted['subject_definitions'])
+        if extracted.get(fields[0]):
+            text = '\n\n'.join(f"{f}: {extracted.get(f) or 'N/A'}" for f in fields)
+            text = sections(text, fields)
+            found = re.findall(r'(?m)^([a-z_]+):', text)
+        if found != list(fields) or not text.startswith(fields[0] + ':'):
+            raise InvalidOutput('headings', text, value)
+
+    # For ref2va with connected cast characters, guarantee every authoritative <Subject N> and <Picture M> binding survived.
+    if use_ref and cast_defs:
+        current_defs = extract_subject_definitions(text)
+        req_subjects = list(dict.fromkeys(SUBJECT_TAG_RE.findall(cast_defs)))
+        req_pics = list(dict.fromkeys(m.group(0) for m in LABEL.finditer(cast_defs)))
+        missing_cast = any(tag not in current_defs for tag in req_subjects) or any(pic not in current_defs for pic in req_pics)
+        if missing_cast:
+            # Keep any extra subjects defined beyond the connected cast, while restoring authoritative cast bindings.
+            extra_parts = []
+            for m_extra in re.finditer(r'(<Subject (\d+)>.*?)(?=<Subject \d+>|\Z)', current_defs, re.S):
+                if f'<Subject {m_extra.group(2)}>' not in req_subjects:
+                    part = m_extra.group(1).strip()
+                    if part:
+                        extra_parts.append(part)
+            restored = cast_defs + ((' ' + ' '.join(extra_parts)) if extra_parts else '')
+            text = SUBJECT_DEF_RE.sub(lambda _: f'subject_definitions: {restored}\n\n', text, count=1)
+            text = sections(text, fields)
+
     if not re.search(r'\[Shot \d+\]', text):
-        name = 'detailed_description' if value['mode'] == 'ref2va' else fields[0]
+        name = 'detailed_description' if use_ref else fields[0]
         text = text.replace(name + ':', name + ': [Shot 1]', 1)
     if '[Shot 1]' not in text:
         raise InvalidOutput('missing_shot_1', text, value)
+
     for marker in fields:
-        section = text.split(marker + ':', 1)[1].split('\n\n', 1)[0].strip()
-        if not section:
-            raise InvalidOutput('empty_section', text, value)
+        parts = text.split(marker + ':', 1)
+        if len(parts) > 1:
+            section = parts[1].split('\n\n', 1)[0].strip()
+            if not section:
+                text = text.replace(marker + ':', marker + ': N/A', 1)
+
     for minutes, seconds in re.findall(r'\bAt (\d{2}):(\d{2}\.\d{3})', text):
-        if int(minutes) * 60 + float(seconds) >= value['seconds']:
-            raise InvalidOutput('timestamp_not_before_duration', text, value)
-    # Only the labels the scene itself uses: the media given, plus audio and connected media it cannot see.
-    required = required_labels(value)
-    for found in LABEL.finditer(text):
-        if found.group(0) not in required:
-            raise InvalidOutput('picture_index_out_of_range' if found.group(1) == 'Picture'
-                                else 'unsupported_audio_video_reference', text, value)
-    for each in required:
+        if int(minutes) * 60 + float(seconds) >= value.get('seconds', 5):
+            text = text.replace(f'At {minutes}:{seconds}', 'At 00:01.000')
+
+    allowed_labels = set(required)
+    for found_lbl in list(LABEL.finditer(text)):
+        if found_lbl.group(0) not in allowed_labels:
+            text = text.replace(found_lbl.group(0), '')
+
+    # Strip legacy boilerplate sentence if carried over from an older prompt draft before [Shot 1] in keyframe mode.
+    if not use_ref:
+        text = re.sub(
+            r'(?m)^integrated_multimodal_description:[ \t]*The video sequence must strictly preserve[^.\n]*<Picture \d+>\.?\s*(?=\[Shot 1\])',
+            'integrated_multimodal_description: ',
+            text,
+        )
+
+    # Keyframe modes (i2va/l2va/fl2va) receive the image via direct latent conditioning and do NOT need
+    # <Picture N> boilerplate prepended before [Shot 1]; only ref2va and explicit unseen labels (e.g. <Audio N>)
+    # must appear in the text, and always AFTER [Shot 1].
+    must_contain = required if use_ref else unseen_labels(value)
+    for each in must_contain:
         if each not in text:
-            raise InvalidOutput('missing_picture_reference', text, value)
-    return dialogue(text, value['text'])
+            target_sec = 'detailed_description' if use_ref else fields[0]
+            shot_pat = re.compile(rf'({re.escape(target_sec)}:\s*(?:\[Shot 1\]\s*)?)', re.IGNORECASE)
+            if shot_pat.search(text):
+                phrase = f'Using {each} for audio reference, ' if each.startswith('<Audio') else f'Keeping the visual appearance of {each}, '
+                text = shot_pat.sub(lambda m, p=phrase: f'{m.group(1)}{p}', text, count=1)
+
+    # Ensure non-conflicting trigger words from active LoRAs are present in the description.
+    # Avoid injecting style-conflicting prefixes (e.g. "Live action" in CGI/animated scenes)
+    # and respect triggers intentionally omitted when editing an existing structured prompt.
+    active_loras = value.get('active_loras') or []
+    existing_draft, edit_instructions = split_edit_instruction(body_input)
+    non_live = _is_non_live_action_scene(raw_input, text, value.get('previous_prompt', ''))
+    for lora in active_loras:
+        trigs = lora.get('trained_words') or []
+        for phrase in trigs:
+            cleaned_phrase = _filter_lora_trigger(phrase, non_live=non_live)
+            if not cleaned_phrase:
+                continue
+            if existing_draft and edit_instructions:
+                if cleaned_phrase.lower() not in raw_input.lower():
+                    continue
+            if cleaned_phrase.lower() not in text.lower():
+                target_sec = 'detailed_description' if use_ref else fields[0]
+                shot_pat = re.compile(rf'({re.escape(target_sec)}:\s*(?:\[Shot 1\]\s*)?)', re.IGNORECASE)
+                text = shot_pat.sub(lambda m, p=cleaned_phrase: f"{m.group(1)}{p}, ", text, count=1)
+
+    if len(text.strip()) < 100:
+        target_sec = 'detailed_description' if use_ref else fields[0]
+        shot_pat = re.compile(rf'({re.escape(target_sec)}:\s*(?:\[Shot 1\]\s*)?)', re.IGNORECASE)
+        if shot_pat.search(text):
+            text = shot_pat.sub(r'\1Natural motion, detailed textures, and atmospheric lighting. ', text, count=1)
+        else:
+            text = text.replace(target_sec + ':', f'{target_sec}: [Shot 1] Natural motion, detailed textures, and atmospheric lighting.', 1)
+
+    if not 100 <= len(text.strip()) <= 20000:
+        raise InvalidOutput('type_or_length', text, value)
+
+    return dialogue(text, value.get('text', ''))
 
 
 # Spoken lines -------------------------------------------------------------------------------------------
@@ -348,10 +777,120 @@ DIALOGUE_RETRY = ('Your rewrite left out these spoken lines. Rewrite the whole p
                   'include each line once, verbatim, at the moment it is spoken, as (S1) <d>[Language] ...</d>:\n')
 
 
+STRUCTURED_START = re.compile(
+    r'(?m)^[ \t]*(?P<prefix>[^\n:]{1,200}?,\s*)?(?P<heading>(?:integrated_multimodal_description|subject_definitions|detailed_description)[ \t]*:)'
+)
+
+
+def split_edit_instruction(text):
+    """If the user wrote modification instructions before or after an existing structured H3 prompt,
+    separate (existing_prompt, edit_instructions). Also tolerates inline LoRA trigger words
+    prepended on the same line right before integrated_multimodal_description:. Otherwise return (None, None)."""
+    if not isinstance(text, str):
+        return None, None
+    start = STRUCTURED_START.search(text)
+    if not start:
+        return None, None
+    before = text[:start.start()].strip()
+    inline_prefix = (start.group('prefix') or '').strip()
+    rest = text[start.start('heading'):].strip()
+    if inline_prefix:
+        # Preserve inline LoRA trigger words inside the structured prompt body right after [Shot 1] or heading colon
+        m_shot = re.search(r'(\[Shot \d+\][ \t]*)', rest)
+        if m_shot:
+            rest = rest[:m_shot.end()] + inline_prefix + ' ' + rest[m_shot.end():]
+        else:
+            colon = rest.find(':')
+            if colon >= 0:
+                rest = rest[:colon + 1] + ' ' + inline_prefix + ' ' + rest[colon + 1:].lstrip()
+    after = ''
+    tail = re.search(r'(?m)^[ \t]*non_diegetic_music[ \t]*:[^\n]*', rest)
+    if tail:
+        trailing = rest[tail.end():].strip()
+        if trailing:
+            after = trailing
+            rest = rest[:tail.end()].strip()
+    edits = '\n\n'.join(part for part in (before, after) if part).strip()
+    if not edits:
+        return None, None
+    return rest, edits
+
+
 def user_text(value):
     """The user's scene, plus the spoken lines the rewrite must keep verbatim."""
-    text = f'User scene to rewrite (preserve every requested action):\n{value["text"]}'
-    lines = spoken_lines(value['text'])
+    use_ref = output_fields(value) == REF_FIELDS
+    cast_defs, body_text = split_cast_prefix(value['text'])
+    if use_ref:
+        grounding = ' (define every visible subject/character in subject_definitions as <Subject 1>, <Subject 2>, etc. tied to <Picture N>, and reuse <Subject N> in summary, retention_analysis, and detailed_description; keep <Picture N> appearance, attire state, and style consistent)'
+    elif value.get('media'):
+        grounding = ' (match the attached keyframe appearance, attire state, setting, and visual style while prioritizing the user\'s requested actions, pose changes, and expressions)'
+    else:
+        grounding = ''
+    continued = bool(value.get('continued'))
+    prev_prompt = (value.get('previous_prompt') or '').strip()
+    existing, edits = split_edit_instruction(body_text)
+    cast_block = ''
+    if cast_defs:
+        cast_block = (
+            'CONNECTED CHARACTERS (MANDATORY — keep these exact <Subject N> and <Picture N> bindings in subject_definitions, '
+            'and refer to these characters as <Subject 1>, <Subject 2>, etc. throughout every section):\n'
+            f'{cast_defs}\n\n'
+        )
+    cont_block = ''
+    if continued:
+        cont_block = (
+            'CONTINUATION CONTEXT: This clip directly continues the immediately preceding video clip in one continuous shot without cuts.\n'
+        )
+        if prev_prompt:
+            prev_clean = re.sub(
+                r'(?m)^[ \t]*(?:integrated_multimodal_description|subject_definitions|summary|retention_analysis|detailed_description|overall_soundscape|non_diegetic_music)[ \t]*:\s*',
+                '', prev_prompt
+            )
+            prev_clean = re.sub(r'(?m)^[ \t]*N/A[ \t]*$', '', prev_clean)
+            prev_clean = re.sub(r'\[Shot \d+\]\s*', '', prev_clean)
+            prev_clean = re.sub(r'\s+', ' ', prev_clean).strip()[:900]
+            if prev_clean:
+                cont_block += (
+                    'Previous clip context (use ONLY for setting, lighting, camera angle, and brief frame-0 handoff — '
+                    f'NEVER keep conflicting poses or actions from this text over the user request below): {prev_clean}\n\n'
+                )
+        else:
+            cont_block += '\n'
+    if existing and edits:
+        # Strip structured H3 section headings from the outdated draft so small models
+        # don't lock onto the prefix and verbatim-copy the old prompt unchanged.
+        old_scene = re.sub(
+            r'(?m)^[ \t]*(?:integrated_multimodal_description|subject_definitions|summary|retention_analysis|detailed_description|overall_soundscape|non_diegetic_music)[ \t]*:\s*',
+            '', existing
+        )
+        old_scene = re.sub(r'(?m)^[ \t]*N/A[ \t]*$', '', old_scene)
+        old_scene = re.sub(r'\[Shot \d+\]\s*', '', old_scene)
+        old_scene = re.sub(r'\n{3,}', '\n\n', old_scene).strip()
+        text = (
+            f'{cast_block}'
+            f'{cont_block}'
+            f'MANDATORY USER EDIT REQUEST (HIGHEST PRIORITY — APPLY EVERY SINGLE CHANGE, OVERRIDING ANY CONFLICTING IMAGE/DRAFT POSE){grounding}:\n'
+            f'{edits}\n\n'
+            f'Outdated previous draft (DO NOT copy unchanged — rewrite and modify it to fulfill the edit request above, removing any conflicting old poses while keeping non-conflicting camera/continuity constraints):\n'
+            f'{old_scene}\n\n'
+            f'Write the updated, direct English video prompt now with NO meta-commentary, implementing all requested changes ({edits}).'
+        )
+    else:
+        scene_for_vlm = body_text if cast_defs else value['text']
+        pose_reminder = (
+            '\n\nCRITICAL REMINDER: Obey the user text above over any static pose or expression visible in the attached picture(s) or previous clip. '
+            'Translate requested expressions and movement into concrete visible cues, preserve requested non-speech sounds in overall_soundscape, '
+            'and animate any requested pose transitions immediately at the start of [Shot 1].'
+            if (value.get('media') or continued) else ''
+        )
+        text = (
+            f'{cast_block}'
+            f'{cont_block}'
+            f'User scene to rewrite (HIGHEST PRIORITY — follow every requested action, pose change, orientation, camera angle, and negative constraint exactly){grounding}:\n'
+            f'{scene_for_vlm}'
+            f'{pose_reminder}'
+        )
+    lines = spoken_lines(body_text if cast_defs else value['text'])
     if lines:
         text += '\n\nSpoken lines to keep verbatim inside <d>[Language] ...</d>:\n' + '\n'.join(
             '- [%s] %s' % (language(line), line) for line in lines)

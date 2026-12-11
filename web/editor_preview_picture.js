@@ -1,7 +1,8 @@
 import {plan, cssTransform, visibleRect} from './editor_geometry.js';
-import {differentPictureShape} from './editor_frame.js';
-import {PICTURE_DEFAULTS} from './editor_picture_fields.js';
-import {pictureSession} from './editor_picture_session.js';
+import {differentPictureShape} from './editor_frame.js?v=20261210-v72';
+import {PICTURE_DEFAULTS} from './editor_picture_fields.js?v=20261210-v72';
+import {pictureSession} from './editor_picture_session.js?v=20261210-v72';
+import {applyVideoColorFilter, releaseVideoColorFilter} from './editor_color.js?v=20261210-v72';
 const metrics = new WeakMap();
 export function previewPictureTimings(state, reset = false) {
     const value = metrics.get(state) || {draw: [], layout: []};
@@ -103,11 +104,12 @@ export function createPreviewPicture(host, frame, {state, t}) {
         current = value;
         if (!value?.clip || !value.size || value.preview || !value.video) { if (session.draft?.mode === 'crop') session.cancel(); watch(null); reset(); return; }
         if (value.playing && session.draft && session.draft.mode !== 'slider') session.cancel();
+        const extraLayers = Array.isArray(value.extraLayers) ? value.extraLayers : [];
         const nextInputs = [value.clip, state.record, session.draft, state.selection, value.video, value.video.dataset.source,
-            value.size.width, value.size.height, !!value.playing, session.output(value.clip)];
+            value.size.width, value.size.height, !!value.playing, session.output(value.clip), !!value.forceOutput, !!value.hasUnderlay, extraLayers.length, ...extraLayers.flatMap(l => [l.clip, l.video, l.video?.dataset?.source])];
         // ResizeObserver and the transition follower invalidate geometry. A
         // transport tick alone needs neither style writes nor a layout read.
-        if (!force && layout && inputs && nextInputs.every((v, i) => v === inputs[i])) {
+        if (!force && layout && inputs && nextInputs.length === inputs.length && nextInputs.every((v, i) => v === inputs[i])) {
             if (!value.video.requestVideoFrameCallback) draw();
             return;
         }
@@ -120,7 +122,7 @@ export function createPreviewPicture(host, frame, {state, t}) {
             const original = plan(session.draft.original, value.size.width, value.size.height, record.width, record.height);
             p = {...original, crop: p.crop, covers: false};
         }
-        const policy = previewPictureFrame(clip, p, session.draft?.mode, session.output(clip));
+        const policy = value.forceOutput ? {mode: 'output', ...p.output} : previewPictureFrame(clip, p, session.draft?.mode, session.output(clip));
         frame.dataset.pictureMode = policy.mode;
         frame.classList.add('fv-ed-picture-adjusted');
         frame.style.setProperty('--fv-ed-width', String(policy.width)); frame.style.setProperty('--fv-ed-height', String(policy.height));
@@ -132,10 +134,14 @@ export function createPreviewPicture(host, frame, {state, t}) {
         const traditional = policy.mode === 'source' && !clip.rotate && !clip.flip_h && !clip.flip_v && !clip.crop_left && !clip.crop_top && !clip.crop_right && !clip.crop_bottom;
         const different = differentPictureShape({width:Math.round(p.rotated.width),height:Math.round(p.rotated.height)}, record);
         if (oldShade) oldShade.hidden = !traditional || !different || clip.fit === 'contain';
-        // The Fill/Fit switch sits on the preview area (editor_frame.js shows or hides it); here it only turns gray while the part cannot change.
+        // Never disable the Main/Preview view switcher buttons inside .fv-ed-picture-tools.
         const tools = host.querySelector('.fv-ed-picture-tools');
-        if (tools) for (const button of tools.querySelectorAll('button')) button.disabled = !session.canEdit(clip);
-        const nextKey = JSON.stringify([clip, policy, value.video.dataset.source, rect.width, rect.height, hostRect.width, hostRect.height, isSelected(clip), value.playing]);
+        if (tools) {
+            for (const button of tools.querySelectorAll('button:not(.fv-ed-mode-main):not(.fv-ed-mode-preview)')) {
+                button.disabled = !session.canEdit(clip);
+            }
+        }
+        const nextKey = JSON.stringify([clip, policy, value.video.dataset.source, rect.width, rect.height, hostRect.width, hostRect.height, isSelected(clip), value.playing, !!value.hasUnderlay, extraLayers.map(l => [l.clip, l.size, l.video?.dataset?.source])]);
         if (!force && nextKey === key) { recordTime(layouts, started); return; } key = nextKey;
         let view = p;
         if (policy.mode === 'source') {
@@ -147,6 +153,7 @@ export function createPreviewPicture(host, frame, {state, t}) {
         const sx = bw / view.output.width, sy = bh / view.output.height;
         const m = view.matrix.map((v,i) => v * (i % 2 ? sy : sx));
         Object.assign(value.video.style, cssTransform(view, bw, bh));
+        const activeFilterUrl = applyVideoColorFilter(value.video, clip);
         if (traditional) value.video.style.objectFit = 'contain';
         value.video.style.borderRadius = traditional ? `${8/sx}px / ${8/sy}px` : '0';
         if (view.crop.x === 0 && view.crop.y === 0 && view.crop.width === view.source.width && view.crop.height === view.source.height) value.video.style.clipPath = 'none';
@@ -154,8 +161,18 @@ export function createPreviewPicture(host, frame, {state, t}) {
             const polygon = cropping ? picturePolygon(p) : visibleRect(p).polygon;
             value.video.style.clipPath = polygon.length ? `polygon(${polygon.map(([x,y])=>`${x}px ${y}px`).join(',')})` : 'inset(100%)';
         }
+        for (const layer of extraLayers) {
+            if (!layer?.video || !layer.clip || !layer.size) continue;
+            const lc = {...PICTURE_DEFAULTS, ...session.clip(layer.clip)};
+            const lp = plan(lc, layer.size.width, layer.size.height, record.width, record.height);
+            Object.assign(layer.video.style, cssTransform(lp, bw, bh));
+            applyVideoColorFilter(layer.video, lc);
+            layer.video.style.borderRadius = '0';
+            const lpoly = visibleRect(lp).polygon;
+            layer.video.style.clipPath = lpoly.length ? `polygon(${lpoly.map(([x,y])=>`${x}px ${y}px`).join(',')})` : 'inset(100%)';
+        }
         // Existing guide keeps the fit switch; its axis-only shade is replaced here.
-        layout = {p, view, policy, clip, bw, bh, m, left: rect.left-hostRect.left, top: rect.top-hostRect.top, hw: hostRect.width, hh: hostRect.height};
+        layout = {p, view, policy, clip, filterUrl: activeFilterUrl, bw, bh, m, left: rect.left-hostRect.left, top: rect.top-hostRect.top, hw: hostRect.width, hh: hostRect.height};
         shade.hidden = traditional || policy.mode !== 'source' || clip.fit === 'contain';
         shade.style.display = shade.hidden ? 'none' : '';
         shade.setAttribute('viewBox', `0 0 ${bw} ${bh}`);
@@ -179,7 +196,7 @@ export function createPreviewPicture(host, frame, {state, t}) {
                 b.style.top=`${clamp(y,-layout.top+12,layout.hh-layout.top-12)}px`;
             });
         }
-        bed.hidden = cropping || policy.mode !== 'output' || p.covers;
+        bed.hidden = cropping || policy.mode !== 'output' || p.covers || !!value.hasUnderlay;
         outside.hidden = policy.mode !== 'output' || !isSelected(clip);
         draw(); recordTime(layouts, started);
     }
@@ -215,7 +232,7 @@ export function createPreviewPicture(host, frame, {state, t}) {
             pc.drawImage(small,0,0,w,1,pad,0,w,pad); pc.drawImage(small,0,h-1,w,1,pad,pad+h,w,pad);
             pc.drawImage(padded,pad,0,1,ph,0,0,pad,ph); pc.drawImage(padded,pad+w-1,0,1,ph,pad+w,0,pad,ph);
             if (bed.width!==w || bed.height!==h) { bed.width=w; bed.height=h; }
-            const bc=bed.getContext('2d'); bc.clearRect(0,0,w,h); bc.filter=`blur(${radius}px) brightness(0.7)`; bc.drawImage(padded,-pad,-pad); bc.filter='none';
+            const bc=bed.getContext('2d'); bc.clearRect(0,0,w,h); bc.filter=`${layout.filterUrl ? layout.filterUrl + ' ' : ''}blur(${radius}px) brightness(0.7)`; bc.drawImage(padded,-pad,-pad); bc.filter='none';
         }
         if (!outside.hidden) {
             const w=Math.ceil(hw), h=Math.ceil(hh);
@@ -286,5 +303,5 @@ export function createPreviewPicture(host, frame, {state, t}) {
     const unsubscribe=session.subscribe(()=>{if(!session.draft){gesture=null;lines.forEach(l=>l.hidden=true);}update(current,true);});
     const observer=typeof ResizeObserver==='function'?new ResizeObserver(()=>update(current,true)):null;observer?.observe(frame);observer?.observe(host);
     reset();
-    return {update, get timings(){return [...samples];}, dispose(){disposed=true;cancelAnimationFrame(followFrame);window.removeEventListener('blur',session.cancel);metrics.delete(state);watch(null);unsubscribe();observer?.disconnect();frame.removeEventListener('pointerdown',down);window.removeEventListener('pointermove',move, true);window.removeEventListener('pointerup',end, true);window.removeEventListener('pointercancel',end, true);[bed,outside,shade,handles,cropBox,...lines].forEach(n=>n.remove());}};
+    return {update, get timings(){return [...samples];}, dispose(){disposed=true;cancelAnimationFrame(followFrame);window.removeEventListener('blur',session.cancel);metrics.delete(state);watch(null);frame.querySelectorAll('video').forEach(releaseVideoColorFilter);unsubscribe();observer?.disconnect();frame.removeEventListener('pointerdown',down);window.removeEventListener('pointermove',move, true);window.removeEventListener('pointerup',end, true);window.removeEventListener('pointercancel',end, true);[bed,outside,shade,handles,cropBox,...lines].forEach(n=>n.remove());}};
 }

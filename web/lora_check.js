@@ -5,8 +5,19 @@ const size = shape => Array.isArray(shape) ? shape.join('×') : '';
 /** Row notice: partial application has no details; unusable files keep their explanation. */
 export function describeVerdict(verdict, t) {
     if (!verdict) return null;
-    if (verdict.usable !== false) return verdict.usable === true && verdict.precision === 'int8' && verdict.partial > 0
-        ? {partial: true, reason: t('Partly applied', '此 LoRA 部分生效')} : null;
+    if (verdict.usable !== false) {
+        if (verdict.usable === true && verdict.precision === 'int8' && verdict.partial > 0) {
+            const g = verdict.profile?.skipped_groups || {};
+            const parts = [];
+            if (g.adaln) parts.push(t(`${g.adaln} AdaLN`, `${g.adaln} AdaLN`));
+            if (g.token_refiner) parts.push(t(`${g.token_refiner} text`, `${g.token_refiner} 文本层`));
+            if (g.audio) parts.push(t(`${g.audio} audio`, `${g.audio} 音频层`));
+            if (g.other) parts.push(t(`${g.other} other`, `${g.other} 其他`));
+            const detail = parts.length ? ` (${parts.join(', ')} ${t('skipped on INT8', 'INT8 已跳过')})` : '';
+            return {partial: true, reason: t('Partly applied', '部分生效') + detail};
+        }
+        return null;
+    }
     const family = FAMILIES[verdict.family];
     let reason;
     if (verdict.reason === 'unreadable') reason = t('the file could not be read. It may be incomplete; download it again.', '文件无法读取，可能未下载完整，请重新下载');
@@ -32,7 +43,7 @@ export function describeVerdict(verdict, t) {
 
 /** The text and header summary for a prefilled issue; never the file or its path. */
 export function feedbackDraft(name, verdict, described, t = (en) => en) {
-    const base = String(name).split('/').pop();
+    const base = String(name).split(/[\\/]/).pop();
     const text = ['FreeVideo marked this LoRA as unusable. The verdict is reported as a misjudgment.', `File: ${base}`,
         `Check result: ${verdict.reason || 'unknown'}${verdict.family ? ` (${verdict.family})` : ''}${described ? `, ${described.reason}` : ''}`].join('\n');
     const summary = verdict.summary || {};
@@ -45,25 +56,39 @@ export function feedbackDraft(name, verdict, described, t = (en) => en) {
 /** Verdicts by name. Refresh also checks the currently installed model; failures say nothing. */
 export function createVerdicts(fetchApi) {
     let known = new Map(), pending = new Map();
+    const keyOf = (name, civitai) => (civitai ? 'c:' : 'b:') + name;
     return {
         peek: name => known.get(name),
         clear() { known = new Map(); pending = new Map(); },
-        async get(name, {refresh = false} = {}) {
-            if (!refresh && known.has(name)) return known.get(name);
-            if (!pending.has(name)) {
+        async get(name, {refresh = false, civitai = false} = {}) {
+            const existing = known.get(name);
+            if (!refresh && existing && (!civitai || existing.profile?.civitai_checked || existing.usable === false)) {
+                return existing;
+            }
+            const pkey = keyOf(name, civitai);
+            if (!pending.has(pkey)) {
                 const mine = pending, request = (async () => {
                     try {
-                        const response = await fetchApi('/freevideo/lora/check?' + new URLSearchParams({name}), {cache: 'no-store'});
+                        const params = new URLSearchParams({name});
+                        if (civitai) params.set('civitai', '1');
+                        const response = await fetchApi('/freevideo/lora/check?' + params, {cache: 'no-store'});
                         const verdict = response.ok ? await response.json() : null;
                         if (mine !== pending) return null;
                         if (verdict && typeof verdict.usable === 'boolean') known.set(name, verdict);
                         return verdict;
                     } catch { return null; }
-                    finally { mine.delete(name); }
+                    finally { mine.delete(pkey); }
                 })();
-                pending.set(name, request);
+                pending.set(pkey, request);
             }
-            return pending.get(name);
+            return pending.get(pkey);
+        },
+        async ensureAll(names, {civitai = false, timeoutMs = 1800} = {}) {
+            const unique = [...new Set((names || []).filter(Boolean))];
+            if (!unique.length) return;
+            const work = Promise.all(unique.map(name => this.get(name, {civitai})));
+            if (!timeoutMs || timeoutMs <= 0) { await work; return; }
+            await Promise.race([work, new Promise(resolve => setTimeout(resolve, timeoutMs))]);
         },
     };
 }

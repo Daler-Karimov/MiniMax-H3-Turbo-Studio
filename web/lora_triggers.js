@@ -56,5 +56,16 @@ export function reconcileLoraTriggers(prompt, records, rows, wordsByName) {
         if (!present) { prefix.push(phrase); owned.add(phrase); }
         next.push({name, words: phrase, added});
     }
-    return {prompt: [...prefix, ...(prompt ? [prompt] : [])].join(', '), records: next};
+    if (!prefix.length) return {prompt, records: next};
+    const inserted = prefix.join(', ');
+    if (!prompt) return {prompt: inserted, records: next};
+    // If prompt starts with a structured H3 heading, insert trigger words after [Shot 1] / heading colon
+    // so we never corrupt the integrated_multimodal_description: heading.
+    const headingMatch = prompt.match(/^([ \t]*(?:integrated_multimodal_description|detailed_description)[ \t]*:[ \t]*(?:\[Shot \d+\][ \t]*)?)/i);
+    if (headingMatch) {
+        const head = headingMatch[1];
+        const tail = prompt.slice(head.length);
+        return {prompt: `${head}${inserted}${tail ? ', ' + tail : ''}`, records: next};
+    }
+    return {prompt: `${inserted}, ${prompt}`, records: next};
 }

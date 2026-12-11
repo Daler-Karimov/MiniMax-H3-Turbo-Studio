@@ -1,5 +1,5 @@
 import {editorIcon} from './editor_icons.js';
-import {isText} from './editor_text_model.js';
+import {isText} from './editor_text_model.js?v=20261210-v72';
 import {listenDialogKey} from './dialog_keys.js';
 // Shared adjustment shell. Tab owners keep their controls and editing policy here.
 const el = (tag, cls, text) => {
@@ -68,6 +68,15 @@ export function createAdjustPanel(host, {state, t, actions}) {
         pane.append(controls); panes.set(kind, {pane, controls});
         buttons.set(kind, tab); tabs.append(tab);
     }
+    const closeBtn = el('button', 'fv-ed-adjust-close', '✕');
+    closeBtn.type = 'button';
+    closeBtn.title = t('Close adjustments', 'Закрыть панель настройки');
+    closeBtn.setAttribute('aria-label', closeBtn.title);
+    closeBtn.onclick = () => {
+        actions.closeAdjustPanel?.();
+        host.hidden = true;
+    };
+    tabs.append(closeBtn);
     element.append(tabs, status, ...[...panes.values()].map(value => value.pane)); host.append(element);
     const media = window.matchMedia?.('(min-width: 1280px)');
     let narrow = media ? !media.matches : false, overlay = false, active = 'video', disposed = false;
@@ -84,11 +93,14 @@ export function createAdjustPanel(host, {state, t, actions}) {
     function paint() {
         if (disposed) return;
         const textKind = context.clips.length && context.clips.every(isText) ? context.clips[0].text_kind : null;
-        // Text and subtitle pages show alone for their own parts; the others only once registered.
-        const available = (textKind ? [textKind] : kinds.slice(0, 3)).filter(kind => entries.has(kind));
+        // Text and subtitle pages show alone for their own parts; only when clips are actually selected.
+        const hasClips = context.clips.length > 0;
+        const available = hasClips ? (textKind ? [textKind] : kinds.slice(0, 3)).filter(kind => entries.has(kind)) : [];
         if (!available.includes(active)) active = available[0];
         if (!available.length) overlay = false;
-        host.hidden = !available.length || (narrow && !overlay); toggleButton.hidden = !available.length || !narrow;
+        actions.onAdjustAvailability?.(available.length > 0);
+        const isTabActive = actions.isAdjustActive ? actions.isAdjustActive() : true;
+        host.hidden = !isTabActive || !available.length || (narrow && !overlay); toggleButton.hidden = !available.length || !narrow;
         toggleButton.setAttribute('aria-expanded', String(narrow && overlay));
         if (shell) { shell.dataset.adjustOpen = String(narrow && overlay); shell.dataset.adjustAvailable = String(!!available.length); }
         status.textContent = context.multiple ? t(`${context.count} parts selected`, `已选 ${context.count} 段`) : '';

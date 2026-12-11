@@ -1,6 +1,6 @@
 // Gesture rules for the sound group: putting the original sound back, explicit replacement.
-import * as model from './editor_model.js';
-import {trackOf, putAudio} from './editor_audio_model.js';
+import * as model from './editor_model.js?v=20261210-v72';
+import {trackOf, putAudio} from './editor_audio_model.js?v=20261210-v72';
 const fail = code => { throw new model.EditError(code); };
 const end = clip => clip.start + clip.frames;
 const busy = clip => ['queued', 'running'].includes(clip.pending);
@@ -24,8 +24,14 @@ export function restoreOriginal(record, id) {
         if (trackOf(next, clip.id).locked) fail('locked');
         if (busy(clip)) fail('busy');
     }
-    // The lane it came from first, then the other one. Nothing is pushed: the picture stays where it is.
-    const lanes = ['a1', 'a2'].map(name => next.tracks.find(track => track.id === name) || {id: name, kind: 'audio', clips: []});
+    // The lane it came from first, then existing audio lanes, then the next available lane. Nothing is pushed.
+    const existingIds = next.tracks.filter(track => track.kind === 'audio').map(track => track.id);
+    const allIds = [...existingIds];
+    for (let n = 2; n <= model.MAX_AUDIO_TRACKS; n++) {
+        const name = `a${n}`;
+        if (!allIds.includes(name)) allIds.push(name);
+    }
+    const lanes = allIds.map(name => next.tracks.find(track => track.id === name) || {id: name, kind: 'audio', clips: []});
     const home = original ? trackOf(next, old.id).id : 'a1';
     lanes.sort((a, b) => (b.id === home) - (a.id === home));
     const lane = lanes.find(track => !track.locked && !track.clips.some(clip => !(original && clip.id === old.id) && overlaps(clip, picture.start, end(picture))));
@@ -44,7 +50,7 @@ export function restoreOriginal(record, id) {
         if (value) sound[name] = value; else delete sound[name];
     }
     sound.link = picture.id; picture.link = sound.id; delete picture.detached_from; delete sound.detached_from;
-    if (!next.tracks.some(track => track.id === lane.id)) next.tracks.push(lane);
+    if (!next.tracks.some(track => track.id === lane.id)) { next.tracks.push(lane); next.tracks.sort(model.compareTracks); }
     const row = next.tracks.find(track => track.id === lane.id);
     row.clips.push(sound); row.clips.sort((a, b) => a.start - b.start);
     return model.parse(next);

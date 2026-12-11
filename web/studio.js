@@ -7,8 +7,8 @@ import { api } from '../../scripts/api.js';
 import { openSetup } from './setup.js';
 import { feedbackButton, feedbackIssueURL } from './feedback.js';
 import { wordmark } from './wordmark.js';
-import { createGenerationProgress, referenceTrimText, thermalText, sharedGpuText, encoderFileText, encoderFilePath } from './generation_progress.js';
-import { viewSwitch, viewChanged, agentTabReady, openAutopilot } from './view_navigation.js';
+import { createGenerationProgress, referenceTrimText, thermalText, sharedGpuText, encoderFileText, encoderFilePath } from './generation_progress.js?v=20261120-v22';
+import { viewSwitch, viewChanged, agentTabReady, openAutopilot } from './view_navigation.js?v=20261210-v72';
 import { agentInterfaceState } from './agent_connect.js';
 import { createUpdateNotice, createVersionInfo, productVersion } from './updates.js';
 import { createPortNotice } from './port_notice.js';
@@ -23,20 +23,23 @@ import { createStudioQueue, randomSeed, turnNodeOn } from './studio_queue.js';
 import { isNetworkTypeError, connectionLostText } from './browser_extension.js';
 import { attachReferencePicker, referenceItems, enhancementMedia, syncReferencePrompt, referenceInputs, mentionAt, handleNames, mediaRows } from './prompt_references.js';
 import { attachTermSuggest } from './prompt_terms.js';
-import { castInRows, expandCast, mentionHandle, mentionState, mentionedIds, withCharacter, MAX_PICTURES_EACH } from './cast_mention.js';
-import { attachMentionOverlay } from './cast_overlay.js';
-import { openCastLibrary } from './cast_source.js';
+import { cardPictures, cardReferenceCount, castInRows, expandCast, mentionHandle, mentionState, mentionedIds, syncCharacter, withCharacter, withoutCharacter } from './cast_mention.js?v=20261209-v55';
+import { attachMentionOverlay } from './cast_overlay.js?v=20261209-v55';
+import { openCastLibrary } from './cast_source.js?v=20261209-v55';
 import { uploadMedia } from './media_upload.js';
 import { reconcileLoraTriggers } from './lora_triggers.js';
-import { createVerdicts, describeVerdict, feedbackDraft } from './lora_check.js';
-import { continuationUpscale, createSamplingEffort, effortFor, effortsFrom, passSwitch, stepCacheOf, upscaleOf } from './sampling_effort.js';
+import { createVerdicts, describeVerdict, feedbackDraft } from './lora_check.js?v=20261209-v56';
+import { analyzeLoraStack, confirmLoraWarningsModal, detectTaskMode, loraBadges } from './lora_advisor.js?v=20261210-v64';
+import { openLoraInfoDialog } from './lora_info_dialog.js?v=20261206-v43';
+import { createLoraTreeBrowser, openLoraPopover, renderLoraButtonLabel, normalizeLoraName, resolveMovedLoraName } from './lora_picker.js?v=20261209-v51';
+import { continuationUpscale, createSamplingEffort, effortFor, effortsFrom, passSwitch, stepCacheOf, upscaleOf } from './sampling_effort.js?v=20261207-v46';
 import { resultActions, previewBadge, icon, actionsUnavailable } from './result_actions.js';
-import { createPromptEnhancer } from './prompt_enhance.js';
+import { createPromptEnhancer } from './prompt_enhance.js?v=20261119-v3';
 import { createRequestAssets, enabledLoras, referenceFiles } from './request_assets.js';
 import { promptDraftTrouble, rememberPromptDraft, restorePromptDraft, savePromptDraft, trackPromptDraft, watchPromptDraftTrouble } from './prompt_draft.js';
 import { canvasDimensions, imageSizeSelection } from './studio_size.js';
 import { createCapabilityView } from './capability_view.js';
-import { openEditorView } from './editor_loader.js';
+import { openEditorView } from './editor_loader.js?v=20261210-v72';
 import { frameShapes, frameSize } from './frame_sizes.js';
 import { createFirstRunGuide } from './first_run_guide.js';
 import { SHOWCASE_SCENE } from './entry_showcase.js';
@@ -44,7 +47,8 @@ import { createStudioLength, savedSeconds } from './studio_length.js?v=20261011-
 import { firstFrameRow } from './first_frame_row.js';
 import { createStudioChain, chainPosition, chainParts, chainSplit, composePartText, readChainResult, sumPartEstimates, singleRunSnapshot } from './studio_chain.js?v=20261019-words';
 import { waitingText } from './chain_support.js';
-import { createExtendState, extendText, extendSourceProblem, extendSourceState, readExtendRecord, extendSnapshot, mountExtendThumbnail, videoUnavailableText } from './studio_extend.js';
+import { createExtendState, extendText, extendSourceProblem, extendSourceState, readExtendRecord, extendSnapshot, mountExtendThumbnail, videoUnavailableText } from './studio_extend.js?v=20261127-v38';
+import { createStartEndSlots } from './start_end_slots.js?v=20261209-v60';
 import { topDialog, isolateDialogKeys, listenDialogKey, routeDialogKey } from './dialog_keys.js';
 
 const languageOverride = typeof location !== 'undefined'
@@ -71,8 +75,8 @@ function loraStrengthBox(initial, commit) {
     sync();
     return {input, mark};
 }
-const css = document.createElement('link'); css.rel = 'stylesheet'; css.href = new URL('./studio.css', import.meta.url).href; document.head.append(css);
-const effortCss = document.createElement('link'); effortCss.rel = 'stylesheet'; effortCss.href = new URL('./sampling_effort.css', import.meta.url).href; document.head.append(effortCss);
+const css = document.createElement('link'); css.rel = 'stylesheet'; css.href = new URL('./studio.css?v=20261210-v67', import.meta.url).href; document.head.append(css);
+const effortCss = document.createElement('link'); effortCss.rel = 'stylesheet'; effortCss.href = new URL('./sampling_effort.css?v=20261121-v26', import.meta.url).href; document.head.append(effortCss);
 const enhanceCss = document.createElement('link'); enhanceCss.rel = 'stylesheet'; enhanceCss.href = new URL('./prompt_enhance.css', import.meta.url).href; document.head.append(enhanceCss);
 const el = (tag, label, cls) => { const e = document.createElement(tag); if (label != null) e.textContent = label; if (cls) e.className = cls; return e; };
 // One line per part of a long video, under the preview. A part that has not started opens in
@@ -233,9 +237,11 @@ function set(node, name, value) {
     rememberPromptDraft(api, node); return true;
 }
 function upstream(node, name) {
-    const input = node.inputs?.find(i => i.name === name);
-    const link = input?.link != null ? node.graph.links[input.link] : null;
-    return link ? node.graph.getNodeById(link.origin_id) : null;
+    const input = node?.inputs?.find(i => i.name === name);
+    const links = node?.graph?.links;
+    const link = input?.link != null ? (links?.get?.(input.link) ?? links?.[input.link]) : null;
+    const originId = link ? (link.origin_id ?? link[1]) : null;
+    return originId != null ? node.graph.getNodeById(originId) : null;
 }
 function view(file, type = 'input') {
     const split = file.lastIndexOf('/');
@@ -328,17 +334,125 @@ const rememberLora = name => {
     if (!name) return;
     try { localStorage.setItem(LORA_RECENT, JSON.stringify([name, ...recentLoras().filter(n => n !== name)].slice(0, LORA_RECENT_MAX))); } catch {}
 };
-export function loraPanel(node, panel, {promptNode = null} = {}) {
+async function fetchLoraCatalog() {
+    try {
+        const res = await api.fetchApi('/freevideo/lora/folders', {cache: 'no-store'});
+        if (res.ok) {
+            const data = await res.json();
+            if (data && Array.isArray(data.files)) {
+                return {
+                    files: data.files.filter(n => typeof n === 'string' && n.toLowerCase().endsWith('.safetensors')),
+                    folders: Array.isArray(data.folders) ? data.folders.filter(f => typeof f === 'string') : [],
+                    skipped: Number(data.skipped) || 0,
+                };
+            }
+        }
+    } catch {}
+    const response = await api.fetchApi('/models/loras', {cache: 'no-store'});
+    if (!response.ok) throw new Error(response.statusText);
+    const listed = await response.json();
+    const arr = Array.isArray(listed) ? listed : [];
+    return {
+        files: arr.filter(n => typeof n === 'string' && n.toLowerCase().endsWith('.safetensors')),
+        folders: [],
+        skipped: arr.filter(n => typeof n === 'string' && /\.(ckpt|pt|pth|bin|sft)$/i.test(n)).length,
+    };
+}
+export function loraPanel(node, panel, {promptNode = null, getTaskMode = null, onAnalysis = null} = {}) {
+    const advisorBox = el('div', null, 'fv-lora-advisor'); advisorBox.hidden = true;
     const list = el('div', null, 'fv-lora-list'), note = el('p', '', 'fv-lora-note');
-    const actions = el('div', null, 'fv-lora-add'); panel.append(list, actions, note);
-    let names = [], disposed = false, rendering = false, renderAgain = false;
+    const actions = el('div', null, 'fv-lora-add');
+    let names = [], folders = [], disposed = false, rendering = false, renderAgain = false;
     const drafts = new Map(), errors = new Map(), saves = new Map();
     let skipped = 0;
     const idleNote = () => loraWarning() + (skipped ? t(skipped === 1 ? ' 1 other LoRA file in the folder is not in .safetensors format and is not listed.' : ` ${skipped} other LoRA files in the folder are not in .safetensors format and are not listed.`, ` 文件夹中另有 ${skipped} 个 LoRA 文件不是 .safetensors 格式，未列出。`) : '');
     const verdicts = createVerdicts((path, options) => api.fetchApi(path, options));
     let rowChecks = [];
+    let rowBadgeUpdaters = [];
     let focusGrip = null;
+    let activePopover = null;
+    let stopDrag = null;
     const read = () => { const rows = JSON.parse(value(node, 'adapters') || '[]'); if (!Array.isArray(rows) || rows.length > 32) throw new Error(t('Use at most 32 LoRAs', '最多使用 32 个 LoRA')); return rows; };
+    const resolveTaskMode = (overrideMode = null) => {
+        if (overrideMode) return overrideMode;
+        if (typeof getTaskMode === 'function') {
+            try {
+                const mode = getTaskMode();
+                if (mode) return mode;
+            } catch {}
+        }
+        const target = promptNode || (node.graph?._nodes || []).find(n => (n.type === 'FreeVideoGenerate' || n.comfyClass === 'FreeVideoGenerate') && upstream(n, 'loras') === node);
+        if (!target) return 't2v';
+        const continued = Boolean(target.freevideoContinues?.());
+        const mNode = upstream(target, 'media');
+        let rows = [];
+        try { rows = JSON.parse(value(mNode, 'assets') || '[]'); } catch { rows = []; }
+        const activeRows = Array.isArray(rows) ? rows.filter(r => r && r.enabled !== false) : [];
+        const hasLinked = name => Boolean(mNode?.inputs?.some(i => i.name === name && i.link != null));
+        return detectTaskMode({
+            continued,
+            hasFirst: activeRows.some(r => r.role === 'first') || hasLinked('first') || linked(target, 'first'),
+            hasLast: activeRows.some(r => r.role === 'last') || hasLinked('last') || linked(target, 'last'),
+            hasReferences: activeRows.some(r => r.role === 'reference') || referenceInputs.some(hasLinked) || hasLinked('reference_audio') || linked(target, 'references'),
+            hasCharacters: activeRows.some(r => r.role === 'reference' && r.cast?.id),
+        });
+    };
+    const paintAdvisor = (overrideMode = null) => {
+        if (disposed) return null;
+        let rows = [];
+        try { rows = read(); } catch { rows = []; }
+        const taskMode = resolveTaskMode(overrideMode);
+        const analysis = analyzeLoraStack({loras: rows, taskMode, verdicts, t});
+        if (!analysis.activeCount) {
+            advisorBox.hidden = true;
+            advisorBox.replaceChildren();
+        } else {
+            advisorBox.hidden = false;
+            advisorBox.dataset.status = analysis.status;
+            const head = el('div', null, 'fv-lora-advisor-head');
+            const dot = el('span', null, 'fv-lora-dot');
+            dot.setAttribute('aria-hidden', 'true');
+            const sumEl = el('span', analysis.summary, 'fv-lora-advisor-summary');
+            head.append(dot, sumEl);
+            if (analysis.checking) {
+                head.append(el('span', t('checking…', '检测中…'), 'fv-lora-advisor-checking'));
+            }
+            const children = [head];
+            if (analysis.warnings.length) {
+                const ul = el('ul', null, 'fv-lora-advisor-list');
+                for (const w of analysis.warnings) {
+                    const li = el('li', null, 'fv-lora-advisor-item ' + (w.severity === 'danger' ? 'is-danger' : 'is-warn'));
+                    const b = el('span', null, 'fv-lora-advisor-dot');
+                    b.setAttribute('aria-hidden', 'true');
+                    li.append(b, el('span', w.message));
+                    ul.append(li);
+                }
+                children.push(ul);
+            }
+            advisorBox.replaceChildren(...children);
+        }
+        try { onAnalysis?.(analysis); } catch {}
+        return analysis;
+    };
+    const syncMode = () => {
+        if (disposed) return;
+        for (const fn of rowBadgeUpdaters) fn();
+        paintAdvisor();
+    };
+    const analyzeNow = async ({civitai = true, timeoutMs = 1800, taskMode = null} = {}) => {
+        let rows = [];
+        try { rows = read(); } catch { rows = []; }
+        const activeNames = rows
+            .filter(r => r && typeof r.name === 'string' && r.name.trim() && r.enabled !== false && Number(r.strength ?? 1) !== 0)
+            .map(r => r.name);
+        if (!activeNames.length) return paintAdvisor(taskMode);
+        await verdicts.ensureAll(activeNames, {civitai, timeoutMs});
+        if (disposed) return null;
+        for (const fn of rowBadgeUpdaters) fn();
+        return paintAdvisor(taskMode);
+    };
+    let userToggledBrowser = false;
+    let browserOpen = (() => { try { return read().length === 0; } catch { return true; } })();
     function syncPrompt(rows) {
         const targets = new Set([promptNode, ...(node.graph?._nodes || []).filter(target =>
             (target.type === 'FreeVideoGenerate' || target.comfyClass === 'FreeVideoGenerate') && upstream(target, 'loras') === node)].filter(Boolean));
@@ -378,6 +492,21 @@ export function loraPanel(node, panel, {promptNode = null} = {}) {
         } catch (error) { note.textContent = error.message; }
     }
     const write = rows => { if (set(node, 'adapters', JSON.stringify(rows))) { syncPrompt(rows); window.dispatchEvent(new CustomEvent('freevideo-loras', {detail: node.id})); } };
+    function openInfoFor(name, triggerInput = null) {
+        openLoraInfoDialog({
+            api,
+            name,
+            t,
+            onApplyTriggers: async words => {
+                if (triggerInput) triggerInput.value = words;
+                drafts.set(name, words);
+                errors.delete(name);
+                await saveTriggers(name, words);
+                if (drafts.get(name) === words) drafts.delete(name);
+                refreshTriggerWords(name);
+            },
+        });
+    }
     // A LoRA the model cannot take is switched off here, so it is not sent with the request.
     function disableUnusable(name) {
         if (disposed) return;
@@ -407,45 +536,134 @@ export function loraPanel(node, panel, {promptNode = null} = {}) {
         };
         grip.onpointerdown = event => {
             if (event.button > 0) return;
-            event.preventDefault(); wrap.classList.add('fv-lora-dragging');
+            event.preventDefault(); event.stopPropagation();
+            stopDrag?.();
+            wrap.classList.add('fv-lora-dragging');
+            const pointerId = event.pointerId;
             const move = e => {
+                if (e.pointerId !== pointerId) return;
+                e.preventDefault();
                 const next = [...list.children].find(row => row !== wrap && e.clientY < row.getBoundingClientRect().top + row.getBoundingClientRect().height / 2);
                 if (next) { if (wrap.nextElementSibling !== next) list.insertBefore(wrap, next); }
                 else if (list.lastElementChild !== wrap) list.append(wrap);
             };
-            const end = e => {
-                for (const [type, handler] of [['pointermove', move], ['pointerup', end], ['pointercancel', end]]) window.removeEventListener(type, handler);
+            const detach = () => {
+                for (const [type, handler] of [['pointermove', move], ['pointerup', end], ['pointercancel', end]]) window.removeEventListener(type, handler, true);
+                window.removeEventListener('blur', cancel);
                 wrap.classList.remove('fv-lora-dragging');
+                if (stopDrag === detach) stopDrag = null;
+            };
+            const end = e => {
+                if (e.pointerId !== pointerId) return;
+                detach();
                 const order = [...list.children].map(row => Number(row.dataset.index));
                 if (e.type === 'pointercancel') { render(); return; }
                 reorder(order);
             };
-            // Moving the row in the DOM drops pointer capture, so the drag listens on the window.
-            for (const [type, handler] of [['pointermove', move], ['pointerup', end], ['pointercancel', end]]) window.addEventListener(type, handler);
+            const cancel = () => { detach(); render(); };
+            stopDrag = detach;
+            // Capture phase runs before the editor dialog's bubble-phase stopPropagation(),
+            // and listening on window survives DOM re-insertion dropping pointer capture.
+            for (const [type, handler] of [['pointermove', move], ['pointerup', end], ['pointercancel', end]]) window.addEventListener(type, handler, true);
+            window.addEventListener('blur', cancel);
         };
         return grip;
     }
+    const browser = createLoraTreeBrowser({
+        t,
+        mode: 'browse',
+        onToggle: name => {
+            try {
+                const rows = read();
+                const targetNorm = normalizeLoraName(name);
+                const existingIndex = rows.findIndex(r => normalizeLoraName(r.name) === targetNorm);
+                if (existingIndex >= 0) {
+                    rows.splice(existingIndex, 1);
+                } else {
+                    if (rows.length >= 32) throw new Error(t('Use at most 32 LoRAs', '最多使用 32 个 LoRA'));
+                    rememberLora(name);
+                    rows.push({name, strength: 1, enabled: true});
+                }
+                userToggledBrowser = true;
+                browserOpen = true;
+                write(rows);
+            } catch (error) { note.textContent = error.message; }
+        },
+        onInfo: name => openInfoFor(name),
+        onRefresh: () => refresh(),
+    });
+    const syncBrowserVisibility = rows => {
+        browser.element.hidden = !browserOpen;
+        add.textContent = browserOpen ? t('Done', '完成') : t('Add', '添加');
+        add.setAttribute('aria-expanded', String(browserOpen));
+        browser.sync({
+            files: names,
+            folders,
+            activeNames: (rows || []).map(r => r.name),
+            recent: recentLoras(),
+        });
+    };
+    panel.append(advisorBox, list, actions, browser.element, note);
     function render() {
         if (disposed) return;
         if (rendering) { renderAgain = true; return; }
         rendering = true;
         try {
             rowChecks = [];
+            rowBadgeUpdaters = [];
             list.replaceChildren(); clear.remove();
             const rows = read();
+            // Auto-relink LoRAs that the user moved into subfolders (exact unique basename match).
+            if (names.length) {
+                let relinked = false;
+                for (const row of rows) {
+                    if (!row || typeof row.name !== 'string' || !row.name) continue;
+                    const resolved = resolveMovedLoraName(row.name, names);
+                    if (resolved && resolved !== row.name) {
+                        row.name = resolved;
+                        relinked = true;
+                    }
+                }
+                if (relinked) {
+                    const updated = rows.map(r => ({...r}));
+                    queueMicrotask(() => { if (!disposed) write(updated); });
+                }
+            }
             syncPrompt(rows);
             rows.forEach((row, index) => {
                 const wrap = el('div', null, 'fv-lora-row'); wrap.dataset.enabled = String(row.enabled !== false);
                 const enabled = el('input'); enabled.type = 'checkbox'; enabled.checked = row.enabled !== false;
                 enabled.setAttribute('aria-label', t('Enable LoRA', '启用 LoRA')); enabled.onchange = () => { row.enabled = enabled.checked; write(rows); };
-                const select = el('select'); select.setAttribute('aria-label', t('LoRA model', 'LoRA 模型'));
-                const pinned = recentLoras().filter(n => names.includes(n));
-                for (const name of [...new Set([...pinned, ...names, row.name])].filter(Boolean)) { const option = el('option', name); option.value = name; select.append(option); }
-                select.value = row.name; select.title = row.name;
-                select.onchange = () => {
-                    // Leaving a LoRA that could not be used turns the row back on for the new choice.
-                    if (verdicts.peek(row.name)?.usable === false) row.enabled = true;
-                    row.name = select.value; rememberLora(row.name); write(rows);
+                const select = el('button', null, 'fv-lora-select');
+                select.type = 'button';
+                select.dataset.name = row.name;
+                select.setAttribute('aria-label', t('LoRA model', 'LoRA 模型'));
+                select.setAttribute('aria-haspopup', 'dialog');
+                renderLoraButtonLabel(select, row.name, t);
+                select.onclick = async () => {
+                    if (!names.length) await refresh();
+                    if (disposed || !select.isConnected) return;
+                    const availableFiles = [...new Set([...names, row.name])].filter(Boolean);
+                    activePopover = openLoraPopover({
+                        anchor: select,
+                        t,
+                        files: availableFiles,
+                        folders,
+                        currentName: row.name,
+                        activeNames: rows.map(r => r.name),
+                        recent: recentLoras(),
+                        onSelect: picked => {
+                            if (picked === row.name) return;
+                            // Leaving a LoRA that could not be used turns the row back on for the new choice.
+                            if (verdicts.peek(row.name)?.usable === false) row.enabled = true;
+                            row.name = picked; rememberLora(row.name); write(rows);
+                        },
+                        onInfo: name => openInfoFor(name, name === row.name ? trigger : null),
+                        onRefresh: async () => {
+                            await refresh();
+                            return { files: [...new Set([...names, row.name])].filter(Boolean), folders };
+                        },
+                    });
                 };
                 const {input: strength, mark: strengthMark} = loraStrengthBox(row.strength ?? 1, () => { if (strength.value !== '') { row.strength = Number(strength.value); write(rows); } });
                 strength.setAttribute('aria-label', t('LoRA strength', 'LoRA 强度'));
@@ -472,8 +690,12 @@ export function loraPanel(node, panel, {promptNode = null} = {}) {
                     }
                 };
                 select.disabled = strength.disabled = trigger.disabled = row.enabled === false;
+                const infoBtn = button('?', () => openInfoFor(row.name, trigger), 'fv-lora-info-btn');
+                infoBtn.title = t('LoRA description & Civitai link (by hash)', '查看 LoRA 说明与 Civitai 链接');
+                infoBtn.setAttribute('aria-label', infoBtn.title);
                 const remove = button('×', () => { rows.splice(index, 1); write(rows); }); remove.setAttribute('aria-label', t('Remove LoRA', '移除 LoRA'));
-                wrap.append(enabled, select, strength, remove, trigger, strengthMark);
+                const badgesEl = el('div', null, 'fv-lora-badges'); badgesEl.hidden = true;
+                wrap.append(enabled, select, strength, infoBtn, remove, trigger, strengthMark, badgesEl);
                 wrap.dataset.index = String(index); wrap.dataset.sortable = String(rows.length > 1);
                 if (rows.length > 1) wrap.prepend(sortGrip(wrap, index));
                 const problem = el('div', null, 'fv-lora-problem'); problem.hidden = true; wrap.append(problem);
@@ -483,20 +705,38 @@ export function loraPanel(node, panel, {promptNode = null} = {}) {
                     if (row.enabled !== false || wrap.dataset.unusable === 'true' || event.target.closest('button,select,input,.fv-lora-grip')) return;
                     row.enabled = true; write(rows);
                 };
+                const paintBadges = verdict => {
+                    if (!verdict || verdict.usable === false || row.enabled === false) {
+                        badgesEl.hidden = true;
+                        badgesEl.replaceChildren();
+                        return;
+                    }
+                    const items = loraBadges(verdict, resolveTaskMode(), t);
+                    badgesEl.replaceChildren(...items.map(item => {
+                        const chip = el('span', item.text, 'fv-lora-badge fv-lora-badge-' + item.tone);
+                        if (item.title) chip.title = item.title;
+                        return chip;
+                    }));
+                    badgesEl.hidden = items.length === 0;
+                };
+                rowBadgeUpdaters.push(() => paintBadges(verdicts.peek(row.name)));
                 let marked = null;
                 const mark = verdict => {
+                    paintBadges(verdict);
                     const stamp = JSON.stringify(verdict);
-                    if (stamp === marked) return;
+                    if (stamp === marked) { paintAdvisor(); return; }
                     marked = stamp;
                     const described = describeVerdict(verdict, t);
                     const unusable = verdict.usable === false;
                     wrap.dataset.unusable = String(unusable);
                     problem.classList.toggle('fv-lora-partial', Boolean(described?.partial));
-                    problem.hidden = !described || (described.partial && (row.enabled === false || Number(row.strength ?? 1) === 0));
+                    const hasInt8Badge = Boolean(verdict.profile && badgesEl.childElementCount > 0);
+                    problem.hidden = !described || (described.partial && (hasInt8Badge || row.enabled === false || Number(row.strength ?? 1) === 0));
                     off.hidden = row.enabled !== false || unusable;
                     enabled.checked = row.enabled !== false; enabled.disabled = unusable;
                     strength.disabled = trigger.disabled = unusable || row.enabled === false;
                     select.disabled = !unusable && row.enabled === false;
+                    paintAdvisor();
                     if (!described) return;
                     if (described.partial) { problem.textContent = described.reason; return; }
                     enabled.checked = false; enabled.disabled = true; strength.disabled = trigger.disabled = true; select.disabled = false;
@@ -510,16 +750,35 @@ export function loraPanel(node, panel, {promptNode = null} = {}) {
                     if (row.enabled !== false) queueMicrotask(() => disableUnusable(row.name));
                 };
                 const check = refresh => verdicts.get(row.name, {refresh}).then(verdict => {
-                    if (verdict && !disposed && wrap.isConnected && select.value === row.name) mark(verdict);
+                    if (!verdict || disposed || !wrap.isConnected || select.dataset.name !== row.name) return;
+                    mark(verdict);
+                    if (verdict.usable !== false && !verdict.profile?.civitai_checked && row.enabled !== false) {
+                        verdicts.get(row.name, {civitai: true}).then(enriched => {
+                            if (enriched && !disposed && wrap.isConnected && select.dataset.name === row.name) mark(enriched);
+                        });
+                    }
                 });
-                rowChecks.push(check);
-                const known = verdicts.peek(row.name);
-                if (known) mark(known);
-                else check(false);
+                const missingFile = names.length > 0 && !resolveMovedLoraName(row.name, names);
+                if (missingFile) {
+                    problem.classList.remove('fv-lora-partial');
+                    problem.hidden = false;
+                    problem.replaceChildren(el('p', t('File not found in models/loras — pick another or remove.', '在 models/loras 中找不到该文件，请重新选择或移除。')));
+                } else {
+                    rowChecks.push(check);
+                    const known = verdicts.peek(row.name);
+                    if (known) {
+                        mark(known);
+                        if (known.usable !== false && !known.profile?.civitai_checked && row.enabled !== false) check(false);
+                    } else {
+                        check(false);
+                    }
+                    loadTriggers(row.name).catch(error => { if (!disposed && trigger.isConnected) note.textContent = error.message; });
+                }
                 list.append(wrap);
-                loadTriggers(row.name).catch(error => { if (!disposed && trigger.isConnected) note.textContent = error.message; });
             });
             if (rows.length > 1) actions.append(clear);
+            syncBrowserVisibility(rows);
+            paintAdvisor();
             if (focusGrip != null) { list.querySelector(`.fv-lora-row[data-index="${focusGrip}"] .fv-lora-grip`)?.focus(); focusGrip = null; }
             note.textContent = rows.map(row => errors.get(row.name)).find(Boolean) || idleNote();
         } catch (error) {
@@ -532,20 +791,43 @@ export function loraPanel(node, panel, {promptNode = null} = {}) {
         }
     }
     const add = button(t('Add', '添加'), async () => {
-        await refresh(); // The folder may have changed since the list was last read.
-        try { const rows = read(); if (rows.length >= 32) throw new Error(t('Use at most 32 LoRAs', '最多使用 32 个 LoRA')); if (!names.length) throw new Error(t('Put LoRA files (.safetensors) in the models/loras folder, then choose "Add".', '把 LoRA 文件（.safetensors）放进 models/loras 文件夹，再点“添加”。')); const next = recentLoras().find(n => names.includes(n) && !rows.some(row => row.name === n)) ?? names[0]; rememberLora(next); rows.push({name: next, strength: 1, enabled: true}); write(rows); } catch (error) { note.textContent = error.message; }
+        userToggledBrowser = true;
+        browserOpen = !browserOpen;
+        let rows = [];
+        try { rows = read(); } catch {}
+        syncBrowserVisibility(rows);
+        if (browserOpen) {
+            await refresh(); // The folder may have changed since the list was last read.
+            if (!disposed && browserOpen) browser.focusSearch();
+        }
     });
     async function refresh() {
-        try { const response = await api.fetchApi('/models/loras', {cache: 'no-store'}); if (!response.ok) throw new Error(response.statusText); const listed = await response.json(); verdicts.clear(); skipped = (Array.isArray(listed) ? listed : []).filter(n => typeof n === 'string' && /\.(ckpt|pt|pth|bin|sft)$/i.test(n)).length; names = (Array.isArray(listed) ? listed : []).filter(n => typeof n === 'string' && n.toLowerCase().endsWith('.safetensors')); render(); }
+        try {
+            const catalog = await fetchLoraCatalog();
+            if (disposed) return;
+            verdicts.clear();
+            skipped = catalog.skipped;
+            names = catalog.files;
+            folders = catalog.folders;
+            render();
+        }
         catch (error) { if (!disposed) note.textContent = shownMessage(error); }
     }
     // Only deselects: the files stay in the folder and the recent names are kept.
     const clear = button(t('Clear', '清空'), () => { write([]); });
     actions.append(add);
-    const changed = e => { if (String(e.detail) === String(node.id)) render(); };
+    const changed = e => {
+        if (String(e.detail) !== String(node.id)) return;
+        if (!userToggledBrowser) {
+            try { browserOpen = read().length === 0; } catch {}
+        }
+        render();
+    };
     window.addEventListener('freevideo-loras', changed);
     const triggersChanged = e => refreshTriggerWords(e.detail);
     window.addEventListener('freevideo-lora-triggers', triggersChanged);
+    const mediaModeChanged = () => syncMode();
+    window.addEventListener('freevideo-media', mediaModeChanged);
     const configure = node.onConfigure;
     // Only the persistent node panel participates in graph loading.
     if (panel.classList.contains('fv-lora-panel')) node.onConfigure = function (...args) { const result = configure?.apply(this, args); queueMicrotask(render); return result; };
@@ -553,36 +835,50 @@ export function loraPanel(node, panel, {promptNode = null} = {}) {
     // its model context without rebuilding rows or interrupting edits.
     const modelTimer = setInterval(() => { for (const check of rowChecks) check(true); }, 5000);
     render(); refresh();
-    const dispose = () => { disposed = true; clearInterval(modelTimer); window.removeEventListener('freevideo-loras', changed); window.removeEventListener('freevideo-lora-triggers', triggersChanged); };
+    const dispose = () => { disposed = true; stopDrag?.(); activePopover?.close?.(); clearInterval(modelTimer); window.removeEventListener('freevideo-loras', changed); window.removeEventListener('freevideo-lora-triggers', triggersChanged); window.removeEventListener('freevideo-media', mediaModeChanged); };
     dispose.refresh = refresh;
+    dispose.syncMode = syncMode;
+    dispose.analyzeNow = analyzeNow;
     return dispose;
 }
 
 // A workflow without a LoRA node can still take LoRAs from the creation panel: the first one adds a FreeVideoLoRAStack node
 // wired to `loras`, and clearing the list removes it with the graph counters it had, so a request with no LoRA is unchanged.
 // The node keeps those counters in its properties, so the same holds after the workflow is saved and opened again.
-const CREATED_BY_PANEL = 'freevideo_creation_lora';
-function pendingLoras(node, existing = null) {
+export const CREATED_BY_PANEL = 'freevideo_creation_lora';
+export function pendingLoras(node, existing = null) {
     const slot = node.inputs?.findIndex(input => input.name === 'loras');
     const LiteGraph = globalThis.LiteGraph;
     if (!(slot >= 0) || !node.graph || (!existing && !LiteGraph?.registered_node_types?.FreeVideoLoRAStack)) return null;
     let stack = existing;
     let adaptersValue = existing ? value(existing, 'adapters') || '[]' : '[]';
-    const adapters = {name: 'adapters', get value() { return stack ? value(stack, 'adapters') || '[]' : adaptersValue; },
+    const resolveStack = () => {
+        if (stack && node.graph?.getNodeById?.(stack.id) === stack) return stack;
+        const hadStack = Boolean(stack);
+        const live = upstream(node, 'loras');
+        stack = (live && widget(live, 'adapters')) ? live : null;
+        if (!stack && hadStack) adaptersValue = '[]';
+        return stack;
+    };
+    const adapters = {name: 'adapters', get value() { const current = resolveStack(); return current ? value(current, 'adapters') || '[]' : adaptersValue; },
         set value(next) { adaptersValue = next; }, callback(next) {
         let rows; try { rows = JSON.parse(next); } catch { return; }
         const graph = node.graph, active = Array.isArray(rows) && rows.length > 0;
+        resolveStack();
         if (active && !stack) {
             stack = LiteGraph.createNode('FreeVideoLoRAStack');
             stack.properties = {...stack.properties, [CREATED_BY_PANEL]: {node: graph.last_node_id, link: graph.last_link_id}};
             stack.pos = [node.pos[0] - 500, node.pos[1] + node.size[1] - 240];
             graph.add(stack); stack.connect(0, node, slot);
         } else if (!active && stack) {
-            const counters = stack.properties?.[CREATED_BY_PANEL];
-            graph.remove(stack);
-            // Ids are numbers in the graph's counters but may be strings on the node.
-            if (counters && Number(graph.last_node_id) === Number(stack.id)) { graph.last_node_id = counters.node; graph.last_link_id = counters.link; }
-            stack = null; graph.change?.(); return;
+            adaptersValue = '[]';
+            if (stack.properties?.[CREATED_BY_PANEL]) {
+                const counters = stack.properties[CREATED_BY_PANEL];
+                graph.remove(stack);
+                // Ids are numbers in the graph's counters but may be strings on the node.
+                if (counters && Number(graph.last_node_id) === Number(stack.id)) { graph.last_node_id = counters.node; graph.last_link_id = counters.link; }
+                stack = null; graph.change?.(); return;
+            }
         }
         if (!stack) return;
         const target = widget(stack, 'adapters');
@@ -590,7 +886,7 @@ function pendingLoras(node, existing = null) {
         graph.change?.();
         window.dispatchEvent(new CustomEvent('freevideo-loras', {detail: stack.id}));
     }};
-    return {get id() { return stack?.id ?? 'creation-lora'; }, graph: node.graph, widgets: [adapters], inputs: []};
+    return {get id() { return resolveStack()?.id ?? 'creation-lora'; }, graph: node.graph, widgets: [adapters], inputs: []};
 }
 
 let current;
@@ -638,6 +934,7 @@ export async function openExtendEditor(record, node = current?.node || app.graph
 
 export function openStudio(node, {extendFrom = null} = {}) {
     if (current?.node === node && current.dialog.open) {
+        current.syncSamplingFromNode?.();
         if (extendFrom) current.enterExtend(extendFrom); else current.dialog.focus();
         viewChanged('studio', node); return current.dialog;
     }
@@ -689,15 +986,20 @@ export function openStudio(node, {extendFrom = null} = {}) {
     const castAssets = () => { const owner = upstream(node, 'media'); const field = owner && widget(owner, 'assets'); return field ? {owner, field} : null; };
     // The library's own upload of a picture goes to the same streaming upload the media panel uses.
     const castUpload = file => uploadMedia(api, file);
-    const castBlocked = reason => ({frames: t('Not available with first and last frames', '首尾帧不能和角色同时使用'),
-        people: t('Up to 3 characters', '最多 3 个角色'), full: t('Up to 32 references', '参考素材最多 32 个'),
-        continued: t('Up to 3 images when continuing', '接续时最多 3\u00a0张')}[reason] || '');
+    const castBlocked = reason => ({
+        frames: t('Not available while Start or End frame is set. Clear Start/End frame first.', '设置了首尾帧时不能同时使用角色，请先清除首尾帧。'),
+        people: t('Up to 3 characters can be included at once.', '最多同时启用 3 个角色。'),
+        full: t('Up to 32 references.', '参考素材最多 32 个。'),
+        continued: t('Up to 3 reference images total when continuing.', '接续模式最多 3 张参考图。'),
+        no_media: t('Connect a FreeVideo Media panel to include characters.', '请先连接 FreeVideo 素材面板。'),
+        no_images: t('Add at least one image to this character first.', '请先为该角色上传至少一张图片。'),
+    }[reason] || '');
     const castPending = new Map();
     function castChoices() {
         if (!castLibrary || linked(node, 'text') || !castAssets()) return [];
         const rows = mediaRows(node);
         return castLibrary.list().filter(card => card.name).map(card => {
-            const state = mentionState(rows, card, Math.min(MAX_PICTURES_EACH, Number(card.images) || 0), {continued: Boolean(extension.source)});
+            const state = mentionState(rows, card, cardReferenceCount(card), {continued: Boolean(extension.source)});
             return {id: card.id, name: card.name, handle: mentionHandle(rows, card, castPending), thumb: card.thumbnail?.file ? view(card.thumbnail.file) : card.thumbnail?.url || '',
                 blocked: state.ok ? '' : castBlocked(state.reason)};
         });
@@ -760,12 +1062,11 @@ export function openStudio(node, {extendFrom = null} = {}) {
         if (ids.join() !== castShown) { castShown = ids.join(); window.dispatchEvent(new CustomEvent('freevideo-cast-mentioned', {detail: ids})); }
     };
     prompt.addEventListener('input', announceCast);
-    const castChanged = event => { if (String(event.detail) === String(mediaNode?.id)) { castOverlay.refresh(); references.refresh(); announceCast(); } };
+    let paintCastHint = null;
+    const castChanged = event => { if (String(event.detail) === String(mediaNode?.id)) { castOverlay.refresh(); references.refresh(); announceCast(); castLibrary?.syncActive?.(); paintCastHint?.(); } };
     window.addEventListener('freevideo-media', castChanged);
     node.freevideoContinues = () => Boolean(extension.source);
     cleanup.push(() => { castLibrary?.destroy?.(); castLibrary = null; window.removeEventListener('freevideo-media', castChanged); prompt.removeEventListener('input', announceCast); castOverlay.dispose(); delete node.freevideoContinues; });
-    openCastLibrary({api, text: t, viewURL: view, uploadOne: castUpload, onChange: () => { castOverlay.refresh(); references.refresh(); }})
-        .then(library => { if (disposed) library?.destroy?.(); else castLibrary = library; });
     let requestAssets = null;
     const enhancer = createPromptEnhancer({node, input: prompt, editor: promptEditor, api, t, starter, issueButton,
         prepare: text => expandCast(text, mediaRows(node), {continued: Boolean(extension.source)}).text,
@@ -774,7 +1075,25 @@ export function openStudio(node, {extendFrom = null} = {}) {
         onChange: () => { rememberPromptDraft(api, node); requestAssets?.refresh(); },
         setText: text => { set(node, 'text', text || (untouched() ? starter : '')); placeholder(); }, context: () => {
         const media = enhancementMedia(referenceItems(node), linked(node, 'conditioning'));
-        return {seconds: Number(value(node, 'seconds')), media};
+        let loras = [];
+        const stack = upstream(node, 'loras') || node.graph?._nodes?.find(n => n.type === 'FreeVideoLoRAStack' || n.comfyClass === 'FreeVideoLoRAStack');
+        if (stack) {
+            try {
+                const raw = value(stack, 'adapters') || widget(stack, 'adapters')?.value || '[]';
+                const rows = JSON.parse(raw);
+                if (Array.isArray(rows)) loras = rows.filter(r => r && r.name && r.enabled !== false && Number(r.strength) !== 0);
+            } catch {}
+        }
+        const contVideo = extension.source?.video || '';
+        const prevPrompt = (extension.source?.prompt || '').trim();
+        return {
+            seconds: Number(value(node, 'seconds')),
+            media,
+            loras,
+            ...(extension.source ? { continued: true } : {}),
+            ...(extension.source && contVideo ? { continuation_video: contVideo } : {}),
+            ...(extension.source && prevPrompt ? { previous_prompt: prevPrompt } : {})
+        };
     }});
     cleanup.push(() => enhancer.dispose());
     requestAssets = createRequestAssets({t, api, request: () => requestAssetsQuery?.()});
@@ -790,6 +1109,16 @@ export function openStudio(node, {extendFrom = null} = {}) {
     promptHelp.title = t('Prompt guide', '提示词指南');
     promptSection.querySelector('.fv-label').append(promptHelp);
     promptSection.append(enhancer.element);
+    const startEndSlots = createStartEndSlots({
+        node,
+        getMediaNode: () => upstream(node, 'media'),
+        extension,
+        syncExtension,
+        t,
+        api
+    });
+    cleanup.push(startEndSlots.dispose);
+    promptSection.append(startEndSlots.element);
     const canvas = section(t('Frame & duration', '画幅与时长'));
     const canvasLock = el('span', null, 'fv-canvas-lock'); canvasLock.hidden = true; canvasLock.append(icon('lock'));
     canvas.querySelector('.fv-label').append(canvasLock);
@@ -820,7 +1149,8 @@ export function openStudio(node, {extendFrom = null} = {}) {
     resolutionSelect.append(mp, resolutionValue, icon('chevron'));
     const legacyOption = [...mp.options].find(o => Number(o.value) === 1);
     mp.disabled = dimensionsLinked;
-    const seconds = el('input'); seconds.type = 'number'; seconds.required = true; seconds.min = '1.625'; seconds.step = 'any'; seconds.value = savedSeconds(node, value(node, 'seconds')); seconds.disabled = linked(node, 'seconds'); seconds.setAttribute('aria-label', t('Duration in seconds', '时长（秒）')); seconds.dataset.fvGuide = 'seconds';
+    const cleanSeconds = v => Math.max(2, Math.round(Number(v) || 10));
+    const seconds = el('input'); seconds.type = 'number'; seconds.required = true; seconds.min = '2'; seconds.step = '1'; seconds.value = cleanSeconds(savedSeconds(node, value(node, 'seconds'))); seconds.disabled = linked(node, 'seconds'); seconds.setAttribute('aria-label', t('Duration in seconds', '时长（秒）')); seconds.dataset.fvGuide = 'seconds';
     const fields = el('div', null, 'fv-fields'); fields.append(field(t('Resolution', '清晰度'), resolutionSelect), field(t('Duration · seconds', '时长 · 秒'), seconds)); canvas.append(fields);
     const canvasNote = el('div', null, 'fv-canvas-note'), dimensions = el('span'), duration = el('span'); canvasNote.append(dimensions, duration); canvas.append(canvasNote);
     const rangeMount = el('div'); canvas.append(rangeMount);
@@ -863,20 +1193,51 @@ export function openStudio(node, {extendFrom = null} = {}) {
     const upscaleNow = () => upscaleOf(value(node, 'upscale_factor'));
     const setUpscale = factor => { if (widget(node, 'upscale_factor') && value(node, 'upscale_factor') !== String(factor)) set(node, 'upscale_factor', String(factor)); };
     const effort = createSamplingEffort(t, {onChange: tier => {
+        if (extension.source) {
+            const factor = tier.name === 'Light' ? 2 : 1.2;
+            baseSteps.value = '8';
+            refineSteps.value = '3';
+            twoPass.checked = true;
+            autoSinglePass = false;
+            set(node, 'base_steps', 8);
+            set(node, 'two_pass', true);
+            set(node, 'refine_steps', 3);
+            set(node, 'step_cache', 'none');
+            set(node, 'upscale_factor', String(factor));
+            syncSamplingSteps();
+            window.dispatchEvent(new CustomEvent('freevideo-settings-change', { detail: { source: 'studio', node: node.id } }));
+            return;
+        }
         baseSteps.value = tier.steps;
         refineSteps.value = 3;
         twoPass.checked = tier.twoPass;
         autoSinglePass = false;
         set(node, 'two_pass', twoPass.checked);
+        if (!tier.twoPass && previewFirst.checked) {
+            previewFirst.checked = false;
+            set(node, 'preview', false);
+        } else if (!tier.twoPass && value(node, 'preview') === true) {
+            set(node, 'preview', false);
+        }
         set(node, 'refine_steps', 3);
         set(node, 'step_cache', tier.stepCache || 'none');
         set(node, 'upscale_factor', String(tier.upscale));
         syncSamplingSteps();
-    }, onPreview: tier => tier ? showEffortEstimate(tier.steps, tier.twoPass, tier.stepCache, tier.upscale) : showEffortEstimate()});
+        updateRunButton();
+        window.dispatchEvent(new CustomEvent('freevideo-settings-change', { detail: { source: 'studio', node: node.id } }));
+    }, onPreview: tier => {
+        if (!tier) { showEffortEstimate(); return; }
+        if (extension.source) {
+            const factor = tier.name === 'Light' ? 2 : 1.2;
+            showEffortEstimate(8, true, null, factor);
+            return;
+        }
+        showEffortEstimate(tier.steps, tier.twoPass, tier.stepCache, tier.upscale);
+    }});
     const samplingSettings = el('div', null, 'fv-sampling-settings');
     const previewFirst = el('input'); previewFirst.type = 'checkbox'; previewFirst.checked = value(node, 'preview') === true;
     function choosePassMode(mode) {
-        if (extension.source) return;
+        if (extension.source && mode === 'off') return;
         const wantsTwoPass = mode !== 'off', wantsPreview = mode === 'preview';
         if (twoPass.checked !== wantsTwoPass) {
             // Switching off uses Max including its cache; switching on uses uncached Light. Typed steps stay.
@@ -889,6 +1250,7 @@ export function openStudio(node, {extendFrom = null} = {}) {
         }
         if (previewFirst.checked !== wantsPreview) { previewFirst.checked = wantsPreview; set(node, 'preview', wantsPreview); }
         syncSamplingSteps(); updateRunButton();
+        window.dispatchEvent(new CustomEvent('freevideo-settings-change', { detail: { source: 'studio', node: node.id } }));
     }
     function syncPassMode() {
         const mode = !twoPass.checked ? 'off' : previewFirst.checked ? 'preview' : 'on';
@@ -900,10 +1262,16 @@ export function openStudio(node, {extendFrom = null} = {}) {
         }
         passOptions[0].disabled = Boolean(extension.source) || passLinked || !widget(node, 'two_pass');
         passOptions[1].disabled = twoPass.disabled;
-        passOptions[2].disabled = Boolean(extension.source) || twoPass.disabled || previewLinked || !widget(node, 'preview');
+        passOptions[2].disabled = twoPass.disabled || previewLinked || !widget(node, 'preview');
         passOptions[2].hidden = !widget(node, 'preview');
     }
-    samplingSettings.append(effort.element, twoPassLabel);
+    const contQualityWarn = el('div', null, 'fv-cont-quality-warn');
+    contQualityWarn.hidden = true;
+    const contQualityText = el('span', null, 'fv-cont-quality-text');
+    const contQualityBtn = el('button', null, 'fv-cont-quality-btn');
+    contQualityBtn.type = 'button';
+    contQualityWarn.append(contQualityText, contQualityBtn);
+    samplingSettings.append(effort.element, twoPassLabel, contQualityWarn);
     canvas.append(samplingSettings); cleanup.push(() => effort.dispose());
     cleanup.push(() => { clearTimeout(effortEstimateTimer); effortEstimateRequest?.abort(); });
     const mediaNode = upstream(node, 'media');
@@ -928,18 +1296,179 @@ export function openStudio(node, {extendFrom = null} = {}) {
     else mediaMount.append(el('p', t('Connect a FreeVideo Media panel in node view to upload here.', '在节点视图连接 FreeVideo 素材面板，可在这里上传。'), 'fv-legacy'));
     paintMediaHint(); mediaDetails.addEventListener('toggle', paintMediaHint);
     controls.addEventListener('change', paintMediaHint, true); controls.addEventListener('input', paintMediaHint, true);
+    const [castDetails, castMount] = expand(t('Characters', '角色'));
+    const castTitle = castDetails.querySelector('summary');
+    const castHint = el('span', '', 'fv-section-hint');
+    castTitle.append(castHint);
+    castDetails.hidden = true;
+    paintCastHint = () => {
+        const rows = castLibrary?.list?.() || [];
+        if (castDetails.open) { castHint.hidden = true; return; }
+        castHint.hidden = false;
+        const activePeople = castInRows(mediaRows(node));
+        if (activePeople.length) {
+            const activeNames = activePeople.map(p => p.name).filter(Boolean).join(', ');
+            castHint.textContent = t(`${activePeople.length} active · ${activeNames}`, `已启用 ${activePeople.length} · ${activeNames}`);
+        } else if (!rows.length) {
+            castHint.textContent = t('Reusable characters — click to include', '可复用角色，点击启用');
+        } else {
+            const names = rows.slice(0, 3).map(r => r.name).filter(Boolean).join(', ');
+            const count = rows.length === 1 ? t('1 character', '1 个角色') : t(`${rows.length} characters`, `${rows.length} 个角色`);
+            castHint.textContent = names ? `${count} · ${names}${rows.length > 3 ? '…' : ''}` : count;
+        }
+    };
+    castDetails.addEventListener('toggle', paintCastHint);
+    const removeCharacterFromMedia = cardId => {
+        const target = castAssets();
+        if (!target) return;
+        const rows = mediaRows(node);
+        const next = withoutCharacter(rows, cardId);
+        if (next.length === rows.length) return;
+        target.field.value = JSON.stringify(next);
+        target.owner.graph?.change?.();
+        window.dispatchEvent(new CustomEvent('freevideo-media', {detail: target.owner.id}));
+        requestAssets?.refresh();
+    };
+    const syncCharacterInMedia = card => {
+        const target = castAssets();
+        if (!target || !card?.id) return;
+        const rows = mediaRows(node);
+        if (!rows.some(r => r?.cast?.id === card.id)) return;
+        const next = syncCharacter(rows, card);
+        if (JSON.stringify(next) === JSON.stringify(rows)) return;
+        target.field.value = JSON.stringify(next);
+        target.owner.graph?.change?.();
+        window.dispatchEvent(new CustomEvent('freevideo-media', {detail: target.owner.id}));
+        requestAssets?.refresh();
+    };
+    const toggleCharacterInMedia = async row => {
+        if (!castLibrary) return {ok: false};
+        const target = castAssets();
+        if (!target) return {ok: false, message: castBlocked('no_media')};
+        const rows = mediaRows(node);
+        if (castInRows(rows).some(entry => entry.id === row.id)) {
+            removeCharacterFromMedia(row.id);
+            return {ok: true, active: false};
+        }
+        const continued = Boolean(extension.source);
+        const preCheck = mentionState(rows, row, Math.max(1, cardReferenceCount(row)), {continued});
+        if (!preCheck.ok) return {ok: false, message: castBlocked(preCheck.reason)};
+        const card = await castLibrary.get(row.id);
+        if (disposed) return {ok: false};
+        const pics = cardPictures(card);
+        if (!pics.length) return {ok: false, message: castBlocked('no_images')};
+        const latestRows = mediaRows(node);
+        const latestTarget = castAssets();
+        if (!latestTarget) return {ok: false, message: castBlocked('no_media')};
+        const postCheck = mentionState(latestRows, card, cardReferenceCount(card), {continued: Boolean(extension.source)});
+        if (!postCheck.ok) return {ok: false, message: castBlocked(postCheck.reason)};
+        latestTarget.field.value = JSON.stringify(withCharacter(latestRows, card, '', {explicit: true}));
+        latestTarget.owner.graph?.change?.();
+        window.dispatchEvent(new CustomEvent('freevideo-media', {detail: latestTarget.owner.id}));
+        requestAssets?.refresh();
+        return {ok: true, active: true};
+    };
+    openCastLibrary({
+        api, text: t, viewURL: view, uploadOne: castUpload, layout: 'panel',
+        activeIds: () => castInRows(mediaRows(node)).map(entry => entry.id),
+        onToggle: toggleCharacterInMedia,
+        onDeleted: removeCharacterFromMedia,
+        onUpdated: syncCharacterInMedia,
+        onAvailable: on => {
+            if (disposed) return;
+            castDetails.hidden = !on;
+            paintCastHint();
+        },
+        onChange: () => {
+            castOverlay.refresh();
+            references.refresh();
+            paintCastHint();
+        },
+    }).then(library => {
+        if (disposed) { library?.destroy?.(); return; }
+        castLibrary = library;
+        if (library?.element) castMount.replaceChildren(library.element);
+        paintCastHint();
+    });
     const connectedLora = upstream(node, 'loras');
     const loraNode = connectedLora?.properties?.[CREATED_BY_PANEL] ? pendingLoras(node, connectedLora) : connectedLora || pendingLoras(node);
     const [loraDetails, loraMount] = expand(t('LoRA', 'LoRA'));
+    const loraSummary = loraDetails.querySelector('summary');
+    const loraStatusPill = el('span', '', 'fv-lora-summary-pill'); loraStatusPill.hidden = true;
+    loraSummary?.append(loraStatusPill);
+    let loraController = null;
+    const currentStudioTaskMode = () => {
+        const rows = mediaRows(node).filter(r => r && r.enabled !== false);
+        const mNode = upstream(node, 'media');
+        const hasLinked = name => Boolean(mNode?.inputs?.some(i => i.name === name && i.link != null));
+        return detectTaskMode({
+            continued: Boolean(extension.source),
+            hasFirst: rows.some(r => r.role === 'first') || hasLinked('first') || linked(node, 'first'),
+            hasLast: rows.some(r => r.role === 'last') || hasLinked('last') || linked(node, 'last'),
+            hasReferences: rows.some(r => r.role === 'reference') || referenceInputs.some(hasLinked) || hasLinked('reference_audio') || linked(node, 'references'),
+            hasCharacters: rows.some(r => r.role === 'reference' && r.cast?.id),
+        });
+    };
+    const updateLoraStatusPill = analysis => {
+        if (!analysis || !analysis.activeCount) { loraStatusPill.hidden = true; return; }
+        loraStatusPill.hidden = false;
+        loraStatusPill.dataset.status = analysis.status;
+        const dot = el('span', null, 'fv-lora-dot');
+        dot.setAttribute('aria-hidden', 'true');
+        const countText = analysis.status === 'ok' ? String(analysis.activeCount) : String(analysis.warnings.length);
+        loraStatusPill.replaceChildren(dot, el('span', countText));
+        loraStatusPill.title = analysis.summary || '';
+    };
     if (loraNode && widget(loraNode, 'adapters')) {
-        const stop = loraPanel(loraNode, loraMount, {promptNode: node}); cleanup.push(stop);
+        const stop = loraPanel(loraNode, loraMount, {
+            promptNode: node,
+            getTaskMode: currentStudioTaskMode,
+            onAnalysis: updateLoraStatusPill,
+        });
+        loraController = stop;
+        cleanup.push(stop);
         loraDetails.addEventListener('toggle', () => { if (loraDetails.open) stop.refresh(); });
         loraDetails.open = JSON.parse(value(loraNode, 'adapters') || '[]').length > 0;
     }
     else if (loraNode && widget(loraNode, 'lora')) {
-        const select = el('select'); select.setAttribute('aria-label', t('LoRA model', 'LoRA 模型'));
-        for (const name of widget(loraNode, 'lora').options?.values || ['None']) { const o = el('option', name); o.value = name; select.append(o); }
-        select.value = value(loraNode, 'lora'); select.onchange = () => { set(loraNode, 'lora', select.value); requestAssets?.refresh(); };
+        const select = el('button', null, 'fv-lora-select');
+        select.type = 'button';
+        select.setAttribute('aria-label', t('LoRA model', 'LoRA 模型'));
+        select.setAttribute('aria-haspopup', 'dialog');
+        let singleFiles = (widget(loraNode, 'lora').options?.values || []).filter(n => n && n !== 'None');
+        let singleFolders = [];
+        let singlePopover = null;
+        renderLoraButtonLabel(select, value(loraNode, 'lora') || 'None', t);
+        const loadSingle = async () => {
+            try {
+                const catalog = await fetchLoraCatalog();
+                singleFiles = catalog.files;
+                singleFolders = catalog.folders;
+            } catch {}
+            return { files: singleFiles, folders: singleFolders };
+        };
+        select.onclick = async () => {
+            await loadSingle();
+            if (!select.isConnected) return;
+            singlePopover = openLoraPopover({
+                anchor: select,
+                t,
+                files: singleFiles,
+                folders: singleFolders,
+                currentName: value(loraNode, 'lora') || 'None',
+                recent: recentLoras(),
+                allowNone: true,
+                onSelect: picked => {
+                    set(loraNode, 'lora', picked);
+                    renderLoraButtonLabel(select, picked, t);
+                    if (picked !== 'None') rememberLora(picked);
+                    requestAssets?.refresh();
+                },
+                onInfo: name => openLoraInfoDialog({ api, name, t }),
+                onRefresh: loadSingle,
+            });
+        };
+        cleanup.push(() => singlePopover?.close?.());
         const {input: strength, mark: strengthMark} = loraStrengthBox(value(loraNode, 'strength'), () => { set(loraNode, 'strength', Number(strength.value)); requestAssets?.refresh(); });
         loraMount.append(field(t('LoRA', 'LoRA'), select), field(t('Strength', '强度'), strength), strengthMark, el('p', loraWarning(), 'fv-lora-note'));
     } else loraMount.append(el('p', loraWarning(), 'fv-lora-note'));
@@ -998,11 +1527,39 @@ export function openStudio(node, {extendFrom = null} = {}) {
         const steps = Number(baseSteps.value);
         if (baseSteps.value !== '' && Number.isInteger(steps) && steps >= 1 && steps <= 32
                 && !linked(node, 'two_pass') && widget(node, 'two_pass')) {
-            if (steps !== 8 && twoPass.checked) { twoPass.checked = false; set(node, 'two_pass', false); autoSinglePass = true; }
+            if (steps !== 8 && twoPass.checked) {
+                twoPass.checked = false; set(node, 'two_pass', false); autoSinglePass = true;
+                if (previewFirst.checked || value(node, 'preview') === true) { previewFirst.checked = false; set(node, 'preview', false); }
+            }
             else if (steps === 8 && autoSinglePass && !extension.source) { twoPass.checked = true; set(node, 'two_pass', true); autoSinglePass = false; }
         }
         syncSamplingSteps();
         baseSteps.reportValidity();
+        window.dispatchEvent(new CustomEvent('freevideo-settings-change', { detail: { source: 'studio', node: node.id } }));
+    };
+    const upscaleFields = el('div', null, 'fv-fields'); upscaleFields.style.marginTop = '12px';
+    const upscaleSelect = el('select');
+    upscaleSelect.setAttribute('aria-label', t('Upscale factor (Two-pass)', '二采放大倍率'));
+    for (const [v, label] of [
+        ['2', '2× (Light · fastest)'],
+        ['1.5', '1.5× (Balanced)'],
+        ['1.2', '1.2× (Medium · sharpest first pass)'],
+    ]) {
+        const opt = el('option', label); opt.value = v; upscaleSelect.append(opt);
+    }
+    upscaleSelect.value = String(upscaleNow());
+    const upscaleRow = field(t('Upscale factor (Two-pass)', '二采放大倍率'), upscaleSelect);
+    upscaleRow.style.gridColumn = '1 / -1';
+    upscaleFields.append(upscaleRow);
+    upscaleSelect.onchange = () => {
+        if (extension.source) return;
+        const factor = String(upscaleOf(upscaleSelect.value));
+        upscaleSelect.value = factor;
+        baseSteps.value = '8'; refineSteps.value = '3'; twoPass.checked = true; autoSinglePass = false;
+        set(node, 'base_steps', 8); set(node, 'refine_steps', 3); set(node, 'two_pass', true);
+        clearStepCache(); setUpscale(factor);
+        syncSamplingSteps();
+        window.dispatchEvent(new CustomEvent('freevideo-settings-change', { detail: { source: 'studio', node: node.id } }));
     };
     // The run button exists only further down; until then its label is set there.
     let runButtonReady = false;
@@ -1028,6 +1585,14 @@ export function openStudio(node, {extendFrom = null} = {}) {
         syncPassMode();
         baseSteps.disabled = baseLinked || !widget(node, 'base_steps') || Boolean(extension.source);
         refineSteps.disabled = !twoPass.checked || linked(node, 'refine_steps') || !widget(node, 'refine_steps') || Boolean(extension.source);
+        const upscaleLinked = linked(node, 'upscale_factor') || !widget(node, 'upscale_factor');
+        if (document.activeElement !== upscaleSelect) upscaleSelect.value = String(upscaleNow());
+        upscaleSelect.disabled = Boolean(extension.source) || !twoPass.checked || upscaleLinked;
+        upscaleRow.title = extension.source
+            ? 'In Continue mode, upscale factor is controlled by the Quality slider (Light = 2×, Medium = 1.2×). High and Max (single pass) are unavailable in Continue mode.'
+            : !twoPass.checked
+                ? 'Available in Two-pass modes (Light / Medium). Turn on Two-pass to choose manually.'
+                : 'First-pass downscale ratio for Two-pass (Light / Medium). Lower value = higher resolution first pass and sharper details.';
         baseSteps.min = twoPass.checked ? '2' : '1';
         refineSteps.max = baseLinked ? '31' : String(Math.max(3, Math.min(31, Number(baseSteps.value || 8) - 1)));
         refineSteps.setCustomValidity(twoPass.checked && !baseLinked && !refineSteps.disabled && Number(refineSteps.value) !== 3 && Number(refineSteps.value) >= Number(baseSteps.value)
@@ -1039,18 +1604,83 @@ export function openStudio(node, {extendFrom = null} = {}) {
                 set(node, name, Number(input.value));
             }
         }
+        const effortLinked = baseLinked || !widget(node, 'base_steps') || linked(node, 'two_pass') || linked(node, 'refine_steps') || linked(node, 'step_cache') || linked(node, 'upscale_factor');
         effort.update({baseSteps: Number(baseSteps.value), refineSteps: Number(refineSteps.value),
             twoPass: twoPass.checked, stepCache: stepCacheNow(), upscale: upscaleNow(),
-            disabled: baseSteps.disabled || linked(node, 'two_pass') || linked(node, 'refine_steps') || linked(node, 'step_cache') || linked(node, 'upscale_factor'),
+            disabled: effortLinked,
+            continuation: Boolean(extension.source),
             reason: extension.source ? continuationReason() : ''});
+        if (extension.source) {
+            const prevPlan = extension.source.sampling_plan || extension.source.geometry?.sampling_plan;
+            if (!prevPlan || typeof prevPlan !== 'object') {
+                contQualityWarn.hidden = true;
+            } else if (!prevPlan.enabled) {
+                contQualityText.textContent = t(
+                    'Previous clip was single-pass (High/Max) — seam will be re-encoded from MP4.',
+                    '上一个片段为单阶段（精细/极致），接续将从 MP4 重新编码衔接帧。'
+                );
+                contQualityBtn.hidden = true;
+                contQualityWarn.hidden = false;
+            } else {
+                const prevScale = upscaleOf(prevPlan.scale ?? 2);
+                const prevTierName = prevScale === 2 ? 'Light' : 'Medium';
+                const curTierName = upscaleNow() === 2 ? 'Light' : 'Medium';
+                if (prevTierName !== curTierName) {
+                    const prevFirst = prevPlan.first?.width && prevPlan.first?.height
+                        ? ` (${prevPlan.first.width}×${prevPlan.first.height})`
+                        : '';
+                    const prevZh = prevTierName === 'Light' ? '轻量' : '标准';
+                    contQualityText.textContent = t(
+                        `Previous clip used ${prevTierName}${prevFirst} — switching re-encodes the seam from MP4 instead of reusing latents.`,
+                        `上一个片段使用 ${prevZh}${prevFirst}，切换质量会从 MP4 重新编码衔接帧，无法复用潜变量。`
+                    );
+                    contQualityBtn.textContent = t(`Use ${prevTierName}`, `切回${prevZh}`);
+                    contQualityBtn.hidden = false;
+                    contQualityBtn.onclick = () => {
+                        const targetFactor = prevTierName === 'Light' ? '2' : '1.2';
+                        set(node, 'base_steps', 8); set(node, 'refine_steps', 3); set(node, 'two_pass', true);
+                        set(node, 'step_cache', 'none'); set(node, 'upscale_factor', targetFactor);
+                        syncSamplingSteps();
+                        window.dispatchEvent(new CustomEvent('freevideo-settings-change', { detail: { source: 'studio', node: node.id } }));
+                    };
+                    contQualityWarn.hidden = false;
+                } else {
+                    contQualityWarn.hidden = true;
+                }
+            }
+        } else {
+            contQualityWarn.hidden = true;
+        }
         refreshEffortEstimate();
     }
+    function syncSamplingFromNode() {
+        if (!node) return;
+        const nb = value(node, 'base_steps');
+        const nr = value(node, 'refine_steps');
+        const ntp = value(node, 'two_pass');
+        const np = value(node, 'preview');
+        if (nb != null && String(nb) !== baseSteps.value) baseSteps.value = String(nb);
+        if (nr != null && String(nr) !== refineSteps.value) refineSteps.value = String(nr);
+        if (ntp != null && (ntp !== false) !== twoPass.checked) twoPass.checked = (ntp !== false);
+        if (np != null && (np === true) !== previewFirst.checked) previewFirst.checked = (np === true);
+        if (document.activeElement !== upscaleSelect) upscaleSelect.value = String(upscaleNow());
+        syncSamplingSteps();
+    }
+    current.syncSamplingFromNode = syncSamplingFromNode;
+    const onSettingsChange = event => {
+        if (event.detail?.source === 'studio' || event.detail?.editorOnly || node?.freevideoEditorOpen) return;
+        if (event.detail?.node && node?.id && String(event.detail.node) !== String(node.id)) return;
+        syncSamplingFromNode();
+    };
+    window.addEventListener('freevideo-settings-change', onSettingsChange);
+    cleanup.push(() => window.removeEventListener('freevideo-settings-change', onSettingsChange));
+    dialog.addEventListener('focus', () => { if (!node?.freevideoEditorOpen) syncSamplingFromNode(); }, true);
     syncSamplingSteps();
-    advanced.append(samplingFields, samplingWarning);
-    // A continuation keeps a two-pass level (Light or Medium).
+    advanced.append(samplingFields, samplingWarning, upscaleFields);
+    // A continuation uses Two-pass 8 + 3 (Light 2x, Medium 1.2x).
     function continuationReason() {
-        const level = effortFor(8, true, 3, null, effort.levels(), upscaleNow());
-        return level?.name === 'Medium' ? t('A continuation uses the Medium level.', '接着生成使用标准档。') : t('A continuation uses the Light level.', '接着生成使用轻量档。');
+        const factor = upscaleNow();
+        return factor === 1.2 ? t('A continuation uses the Medium level (1.2× upscale).', '接着生成使用标准档（1.2×）。') : factor === 1.5 ? 'Continue mode uses Two-pass (1.5× upscale).' : t('A continuation uses the Light level.', '接着生成使用轻量档。');
     }
     function showEffortEstimate(steps = Number(baseSteps.value), twoPassPlan = twoPass.checked, cache = stepCacheNow(), factor = upscaleNow()) {
         effort.setWarning('');
@@ -1376,7 +2006,8 @@ export function openStudio(node, {extendFrom = null} = {}) {
         links.replaceChildren(resultActions(r, t, {diagnostic: reported ? downloadReport : null,
                                                    extend: saved => openExtendEditor(saved, node, {studio: dialog,
                                                        isCurrent: () => dialog.open && dialog.dataset.closing !== 'true' && topDialog() === dialog && result === r}),
-                                                   secondPass: r.preview ? secondPass(r) : null}));
+                                                   secondPass: r.preview ? secondPass(r) : null,
+                                                   secondPassUnavailable: Boolean(r.preview && r.second_pass_available === false)}));
         if (runButtonReady) updateExtendButton();
         // After a video finished just now, point at the report menu until the
         // user closes the tip once, whichever version they first saw it in.
@@ -1493,11 +2124,22 @@ export function openStudio(node, {extendFrom = null} = {}) {
     generate.dataset.fvGuide = 'generate';
     runrow.append(generate, runOptions);
     runButtonReady = true;
+
+    // Dedicated prominent Cancel button directly under Generating button matching user request
+    const studioCancelBtn = el('button', 'fv-cancel-btn', t('Cancel', 'Отмена'));
+    studioCancelBtn.type = 'button';
+    studioCancelBtn.hidden = true;
+    studioCancelBtn.onclick = async (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        await cancelGeneration();
+    };
+
     const queueActions = el('div', null, 'fv-queue-actions');
     const queueDetails = el('details', null, 'fv-queue-details');
     const queueToggle = el('summary'), queueList = el('div', null, 'fv-queue-list');
     queueDetails.append(queueToggle, queueList);
-    const cancelCurrent = button(t('Cancel current', '取消当前'), cancelGeneration, 'fv-quiet');
+    const cancelCurrent = button(t('Stop generation', '停止生成'), cancelGeneration, 'fv-quiet fv-cancel-current');
     const resumeChain = button(t('Continue generating', '继续生成'), async () => {
         resumeChain.disabled = true; failure.clear();
         try { await chainController.resume(); } catch (error) { showQueueError(error); }
@@ -1511,10 +2153,10 @@ export function openStudio(node, {extendFrom = null} = {}) {
     }, 'fv-quiet');
     queueActions.append(queueDetails, cancelCurrent, stopLoop, resumeChain);
     syncResume = () => {
-        resumeChain.hidden = !['cancelled', 'failed', 'interrupted'].includes(chainController?.state?.state) || partList.resumes();
+        resumeChain.hidden = busy || !['cancelled', 'failed', 'interrupted'].includes(chainController?.state?.state) || partList.resumes();
         queueActions.hidden = !chainController?.active && !busy && !queueState?.looping && resumeChain.hidden;
     };
-    runbar.append(requestAssets.element, runrow, queueActions); controls.append(runbar);
+    runbar.append(requestAssets.element, runrow, studioCancelBtn, queueActions); controls.append(runbar);
     const queueError = error => ({
         queue_unavailable: t('Could not read the queue. The loop has stopped; videos already added stay queued.', '暂时读不到队列，循环已停止；已加入的视频还在队列中。'),
         cancel_failed: t('Could not cancel. Try again.', '没有取消成功，请重试。'),
@@ -1599,10 +2241,18 @@ export function openStudio(node, {extendFrom = null} = {}) {
         modeHelp.textContent = multiple ? t('Videos made in parts cannot use batch or loop.', '分段视频不能批量或循环生成。') : runMode === 'loop'
             ? t('Same settings, a new seed each time. Stops when this page closes.', '用当前设置，每次换一个种子；关闭网页后停止。')
             : t('Same settings, a new seed for each video.', '用当前设置，每个视频换一个种子。');
-        cancelCurrent.hidden = !queueState?.running && !chainController?.active;
+        cancelCurrent.hidden = !busy && !queueState?.running && !chainController?.active;
         cancelCurrent.disabled = cancelling;
-        cancelCurrent.textContent = cancelling ? t('Cancelling…', '正在取消…') : t('Cancel current', '取消当前');
+        cancelCurrent.innerHTML = cancelling ? t('Stopping…', '正在停止…') : '<svg viewBox="0 0 16 16" width="12" height="12" fill="currentColor" style="display:inline-block;vertical-align:-1px;margin-right:5px;"><rect x="3" y="3" width="10" height="10" rx="1.5"/></svg>' + t('Stop generation', '停止生成');
         stopLoop.hidden = !queueState?.looping;
+
+        const isGenerating = Boolean(busy || queueState?.running || chainController?.active || submitting);
+        studioCancelBtn.hidden = !isGenerating;
+        studioCancelBtn.disabled = cancelling;
+        studioCancelBtn.textContent = cancelling
+            ? t('Stopping…', '正在停止…')
+            : t('Cancel', '取消');
+
         updateExtendButton();
     }
     function updateExtendButton() {
@@ -1691,21 +2341,33 @@ export function openStudio(node, {extendFrom = null} = {}) {
                 if (stopNote) { status.dataset.error = 'false'; status.textContent = stopNote; }
                 return;
             }
-            await syncQueue();
-            const id = queueController.state().running?.id;
-            if (!id) { cancelling = false; updateRunButton(); return; }
-            cancelling = true; updateRunButton();
-            const reply = await queueController.cancel(id);
+            await syncQueue().catch(() => {});
+            const id = queueController.state().running?.id || activePrompt;
+            if (id) {
+                await queueController.cancel(id).catch(() => {});
+            }
+            const interruptHeaders = {'Content-Type': 'application/json'};
+            const interruptBody = JSON.stringify({});
+            try {
+                await api.fetchApi('/interrupt', {method: 'POST', headers: interruptHeaders, body: interruptBody});
+            } catch {}
+            if (api.interrupt) {
+                try { await api.interrupt(); } catch {}
+            }
+            try {
+                await fetch('/API/InterruptAll', {method: 'POST', headers: interruptHeaders, body: interruptBody});
+            } catch {}
             status.dataset.error = 'false';
-            status.textContent = reply.status === 'cancelling' ? t('Stopping generation…', '正在停止生成…') : '';
+            status.textContent = t('Stopping generation…', '正在停止生成…');
         } catch (error) { cancelling = false; updateRunButton(); showQueueError(error); }
     }
     async function submitDraft() {
         if (capturing || queueState?.submitting) return;
         // Ctrl+Enter leaves focus in a field: commit its edit (change fires on blur) first.
-        const editing = dialog.contains(document.activeElement) ? document.activeElement : null;
+        const scope = dialog.contains(controls) ? dialog : controls;
+        const editing = scope.contains(document.activeElement) ? document.activeElement : null;
         if (editing && editing !== generate) { editing.blur(); editing.focus({preventScroll: true}); }
-        const invalid = [...dialog.querySelectorAll('input:not(:disabled)')].find(e => !e.checkValidity());
+        const invalid = [...scope.querySelectorAll('input:not(:disabled)')].find(e => !e.checkValidity());
         if (invalid) {
             const details = invalid.closest('details'); if (details) details.open = true;
             if (invalid.validity.valueMissing) {
@@ -1719,6 +2381,14 @@ export function openStudio(node, {extendFrom = null} = {}) {
             invalid.focus(); invalid.reportValidity(); return;
         }
         if (!extension.source && !prompt.disabled && !prompt.value.trim() && !untouched()) { prompt.focus(); status.textContent = t('Describe your scene first.', '请先描述画面。'); return; }
+        if (loraController?.analyzeNow) {
+            const loraAnalysis = await loraController.analyzeNow({civitai: true, timeoutMs: 1800});
+            if (disposed) return;
+            if (loraAnalysis?.warnings?.length) {
+                const proceed = await confirmLoraWarningsModal({analysis: loraAnalysis, t});
+                if (!proceed || disposed) return;
+            }
+        }
         const chosenMode = runMode, batchCount = chosenMode === 'batch' ? Number(count.value) : 1;
         const originalSeed = value(node, 'seed'), seedMode = mode.value;
         // A request that is not accepted leaves the node mode as the user had it; a retry turns it on again.
@@ -1840,8 +2510,8 @@ export function openStudio(node, {extendFrom = null} = {}) {
     const clearAddedNote = () => { if (status.textContent === addedNote) status.textContent = ''; };
     seconds.addEventListener('input', clearAddedNote); prompt.addEventListener('input', clearAddedNote);
     seconds.onchange = () => { if (lengthControl.commit({report: false})) updateCanvas(); };
-    const mediaChanged = async e => { if (String(e.detail) !== String(mediaNode?.id)) return; refreshEffortEstimate(true); if (selected !== 'input') return; try { await inputRatio(); } catch (error) { status.textContent = error.message; } };
-    const lorasChanged = e => { if (String(e.detail) === String(loraNode?.id)) refreshEffortEstimate(true); };
+    const mediaChanged = async e => { if (node?.freevideoEditorOpen || String(e.detail) !== String(mediaNode?.id)) return; refreshEffortEstimate(true); if (selected !== 'input') return; try { await inputRatio(); } catch (error) { status.textContent = error.message; } };
+    const lorasChanged = e => { if (!node?.freevideoEditorOpen && String(e.detail) === String(loraNode?.id)) refreshEffortEstimate(true); };
     window.addEventListener('freevideo-loras', lorasChanged);
     cleanup.push(() => window.removeEventListener('freevideo-loras', lorasChanged));
     const resultChanged = e => { if (String(e.detail.node) === String(node.id)) { if (chainController.active || chainController.isBlockOutput(e.detail.value)) { node.freevideoLastResult = result; return; } failure.clear(); showResult(e.detail.value); cancelling = false; status.textContent = ''; syncQueue().catch(() => {}); } };
@@ -1857,11 +2527,18 @@ export function openStudio(node, {extendFrom = null} = {}) {
         if (String(e.detail.node) !== String(node.id)) return;
         if (chainController.progress(e.detail)) return;
         progress.updateReport(e.detail);
-        if (['failed', 'cancelled'].includes(e.detail.phase) || e.detail.result) {
+        if (['failed', 'cancelled', 'complete'].includes(e.detail.phase) || e.detail.result) {
             liveProgressAt = 0; busy = cancelling = false; updateRunButton();
             if (e.detail.phase === 'cancelled') { hideProgress(); status.textContent = t('Cancelled', '已取消'); }
             else if (e.detail.phase === 'failed') { hideProgress(); status.textContent = t('Generation stopped', '生成已停止'); }
-            else if (revealTimer === null) hideProgress();
+            else {
+                if (e.detail.result?.video && result?.video !== e.detail.result.video) {
+                    failure.clear(); showResult(e.detail.result); status.textContent = '';
+                } else if (revealTimer === null) {
+                    hideProgress();
+                }
+                syncQueue().catch(() => {});
+            }
             return;
         }
         liveProgressAt = Date.now(); busy = true; queued = false; updateRunButton(); status.dataset.error = 'false';
@@ -1920,10 +2597,11 @@ export function openStudio(node, {extendFrom = null} = {}) {
         const source = extension.source;
         extendMount.hidden = !source; mediaMount.classList.toggle('fv-extend-active', Boolean(source));
         if (source) runMode = 'single';
+        loraController?.syncMode?.();
         canvasLock.hidden = !source;
         mp.disabled = width.disabled = height.disabled = Boolean(source) || dimensionsLinked;
         for (const shape of shapes.children) shape.disabled = Boolean(source) || dimensionsLinked;
-        seconds.value = savedSeconds(node, value(node, 'seconds'));
+        seconds.value = cleanSeconds(savedSeconds(node, value(node, 'seconds')));
         pixels = node.properties.freevideo_pixels ?? Number(value(node, 'width')) * Number(value(node, 'height')) / 1024 ** 2;
         if (![...mp.options].some(option => Number(option.value) === pixels)) {
             const option = el('option', `${pixels.toFixed(2)} MP`); option.value = pixels; mp.append(option);
@@ -1941,10 +2619,11 @@ export function openStudio(node, {extendFrom = null} = {}) {
             releaseExtendThumbnail = mountExtendThumbnail(image, api, source);
         }
         twoPass.checked = Boolean(source) || value(node, 'two_pass') !== false;
-        previewFirst.checked = !source && value(node, 'preview') === true;
+        previewFirst.checked = value(node, 'preview') === true;
         prompt.value = shown(value(node, 'text')); placeholder(); enhancer.sync();
         // The media panel and the @ list read whether a video is being continued.
         if (mediaNode) window.dispatchEvent(new CustomEvent('freevideo-media', {detail: mediaNode.id}));
+        startEndSlots?.refresh?.();
         syncSamplingSteps(); syncCanvasSize(); seconds.dispatchEvent(new Event('input'));
         prompt.focus({preventScroll: true});
     }

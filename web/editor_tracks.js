@@ -1,17 +1,17 @@
 import {editorIcon} from './editor_icons.js';
-import {displayTracks, isText, isTextTrack, textDropLocked} from './editor_text_model.js';
+import {displayTracks, isText, isTextTrack, textDropLocked} from './editor_text_model.js?v=20261210-v72';
 // Pointer gestures translate coordinates into model calls; the model owns edits.
 // These exports deliberately have no DOM dependencies, so input arithmetic can
 // be checked in Node with the same code that runs in the browser.
-import * as model from './editor_model.js';
-import {timeEstimate} from './editor_genbar.js';
-import {clipPictureSize, updatePictureBadge} from './editor_frame.js';
-import {createSelectionGestures, isMultiple, isTyping} from './editor_select.js';
-import {createTrackMenu} from './editor_menu.js';
+import * as model from './editor_model.js?v=20261210-v72';
+import {timeEstimate} from './editor_genbar.js?v=20261210-v72';
+import {clipPictureSize, updatePictureBadge} from './editor_frame.js?v=20261210-v72';
+import {createSelectionGestures, isMultiple, isTyping} from './editor_select.js?v=20261210-v72';
+import {createTrackMenu} from './editor_menu.js?v=20261210-v72';
 import {transportSnapPoints, setSnapping as setTransportSnapping} from './editor_transport_model.js';
-import {attachAudioTracks} from './editor_audio.js';
-import {renderSpeedBadge} from './editor_speed.js';
-import {speedEdited} from './editor_speed_model.js';
+import {attachAudioTracks} from './editor_audio.js?v=20261210-v72';
+import {renderSpeedBadge} from './editor_speed.js?v=20261210-v72';
+import {speedEdited} from './editor_speed_model.js?v=20261210-v72';
 
 export const SOURCE_TYPE = 'application/x-freevideo-source';
 export const SNAP_DISTANCE = 8;
@@ -110,9 +110,9 @@ export function tickSpacing(zoom) {
     return {minor: 5 * factor, major: 15 * factor};
 }
 
-export function hitEdge(position, width) {
-    if (position < -6 || position > width + 6) return null;
-    const reach = Math.min(6, width / 4);
+export function hitEdge(position, width, allowWide = false) {
+    if (position < -10 || position > width + 10) return null;
+    const reach = allowWide ? Math.min(24, Math.max(8, width / 3)) : Math.min(6, Math.max(3, width / 8));
     return position <= reach ? 'start' : position >= width - reach ? 'end' : null;
 }
 
@@ -146,8 +146,15 @@ export function createTracks(host, {state, sources = {}, t = en => en, actions =
     element.tabIndex = 0; element.setAttribute('role', 'region');
     element.setAttribute('aria-label', t('Editing tracks', '剪辑轨道'));
     const heads = create('div', 'fv-ed-track-heads');
-    const addAudio = create('button', 'fv-ed-add-audio', t('+ Audio track', '＋ 声音轨'));
-    addAudio.type = 'button'; heads.append(addAudio);
+    const headsScroll = create('div', 'fv-ed-track-heads-scroll');
+    const headsList = create('div', 'fv-ed-track-heads-list');
+    headsScroll.append(headsList);
+    const trackActions = create('div', 'fv-ed-track-actions');
+    const addVideo = create('button', 'fv-ed-add-track fv-ed-add-video', t('+ Video', '＋ 画面'));
+    const addAudio = create('button', 'fv-ed-add-track fv-ed-add-audio', t('+ Audio', '＋ 声音'));
+    addVideo.type = addAudio.type = 'button';
+    trackActions.append(addVideo, addAudio);
+    heads.append(headsScroll, trackActions);
     // Narrow heads show only the track's icon; a press opens that track's switches beside it.
     // Pointer down, not click: the track view captures the pointer, so the click lands on the view.
     heads.addEventListener('pointerdown', event => {
@@ -215,17 +222,20 @@ export function createTracks(host, {state, sources = {}, t = en => en, actions =
         const y = event.clientY - content.getBoundingClientRect().top;
         return [...rows].find(([, row]) => y >= row.top && y < row.top + row.height)?.[0];
     };
-    const audioTargetAt = (source, event) => {
+    const dropTargetAt = (source, event) => {
         const track = pointerTrackAt(event);
-        return !source.hasVideo && source.hasAudio && ['a1', 'a2'].includes(track) ? track : undefined;
+        if (source.hasVideo && model.isVideoTrackId(track)) return track;
+        if (!source.hasVideo && source.hasAudio && model.isAudioTrackId(track)) return track;
+        return undefined;
     };
     const sourceInfo = key => typeof sources === 'function' ? sources(key) : sources.get?.(key) || sources[key];
     // The snapping switch lives in the transport model: it empties the point list (and Alt flips it per gesture).
     const snap = snapFrame;
     const allPoints = except => [...new Set([0, state.playhead, ...model.snapPoints(state.record, except)])];
-    const seekPlayhead = (frame, event) => {
+    const seekPlayhead = (frame, event, {distance = 0} = {}) => {
         if (!Number.isSafeInteger(frame) || frame < 0) return {ok: false, reason: 'range'};
-        const at = snap(frame, transportSnapPoints(state, model.snapPoints(state.record, []), event), state.zoom).frame;
+        const snapPoints = transportSnapPoints(state, model.snapPoints(state.record, []), event);
+        const at = snap(frame, snapPoints, state.zoom, {distance}).frame;
         return {ok: true, frame: state.seek(at)};
     };
     const selectGestures = createSelectionGestures({state, element, content, scroll, clips, rows,
@@ -411,6 +421,7 @@ export function createTracks(host, {state, sources = {}, t = en => en, actions =
         for (const row of rows.values()) row.empty.style.width = `${scroll.clientWidth}px`;
         for (const item of clips.values()) {
             position(item.element, item.clip.start, item.clip.frames);
+            if (item.media) item.media.style.backgroundPosition = `-${pixels(item.clip.in || 0)}px center`;
             item.element.classList.toggle('fv-ed-tiny', pixels(item.clip.frames) < 2);
             item.status.hidden = pixels(item.clip.frames) < 24;
         }
@@ -472,11 +483,16 @@ export function createTracks(host, {state, sources = {}, t = en => en, actions =
         selectGestures.finish(null, true);
         cachedPlan = ''; popover.hidden = true;
         const record = state.record, retained = new Set(), tracks = displayTracks(record);
-        const twoAudio = tracks.some(track => track.id === 'a2');
+        const videoTracks = tracks.filter(track => track.kind === 'video');
+        const audioTracks = tracks.filter(track => track.kind === 'audio');
+        const multiVideo = videoTracks.length > 1, multiAudio = audioTracks.length > 1;
+        element.dataset.mediaTracks = String(videoTracks.length + audioTracks.length);
         let top = 24;
         for (const track of tracks) {
-            const name = track.kind === 'text' ? t('Text', '文字') : track.kind === 'subtitle' ? t('Subtitles', '字幕') : track.kind === 'video' ? t('Video', '画面') : twoAudio
-                ? t(`Audio ${track.id === 'a1' ? 1 : 2}`, `声音 ${track.id === 'a1' ? 1 : 2}`) : t('Audio', '声音');
+            const name = track.kind === 'text' ? t('Text', '文字')
+                : track.kind === 'subtitle' ? t('Subtitles', '字幕')
+                    : track.kind === 'video' ? (multiVideo ? t(`Video ${model.trackNumber(track.id)}`, `画面 ${model.trackNumber(track.id)}`) : t('Video', '画面'))
+                        : (multiAudio ? t(`Audio ${model.trackNumber(track.id)}`, `声音 ${model.trackNumber(track.id)}`) : t('Audio', '声音'));
             let row = rows.get(track.id);
             if (!row) {
                 const node = create('div', 'fv-ed-track-row'); node.dataset.track = track.id;
@@ -485,7 +501,7 @@ export function createTracks(host, {state, sources = {}, t = en => en, actions =
                 node.append(empty);
                 const head = create('div', 'fv-ed-track-head'); head.dataset.track = track.id;
                 head.title = name; head.append(icon(track.kind), create('span', '', name));
-                heads.append(head); content.insertBefore(node, overlays);
+                headsList.append(head); content.insertBefore(node, overlays);
                 row = {element: node, head, empty}; rows.set(track.id, row);
             }
             row.head.title = name; row.head.querySelector('span').textContent = name;
@@ -548,9 +564,20 @@ export function createTracks(host, {state, sources = {}, t = en => en, actions =
                 item.media.hidden = visual !== 'done';
                 if (track.kind === 'video') {
                     updatePictureBadge(item.element, clip, record, clipPictureSize(clip, sources), t);
+                    const isPrev = visual === 'done' && Boolean(sourceInfo(key)?.preview);
+                    let prevPill = item.element.querySelector(':scope > .fv-ed-preview-pill');
+                    if (isPrev && pixels(clip.frames) >= 44) {
+                        if (!prevPill) {
+                            prevPill = create('span', 'fv-ed-preview-pill', t('Preview', '预览'));
+                            item.element.append(prevPill);
+                        }
+                    } else {
+                        prevPill?.remove();
+                    }
                     actions.blockNote?.(item, {noted, index, record});
                     const thumbnail = sourceInfo(key)?.thumbnail;
                     item.media.style.backgroundImage = thumbnail ? `url(${JSON.stringify(thumbnail)})` : '';
+                    item.media.style.backgroundPosition = `-${pixels(clip.in || 0)}px center`;
                 } else if (isText(clip)) actions.textClip?.(item, record);
                 else waveform(item, key);
                 updateProgress(item);
@@ -558,13 +585,19 @@ export function createTracks(host, {state, sources = {}, t = en => en, actions =
         }
         for (const [id, row] of rows) if (!tracks.some(track => track.id === id)) { row.element.remove(); row.head.remove(); rows.delete(id); }
         for (const [id, item] of clips) if (!retained.has(id)) { item.component?.dispose(); item.element.remove(); clips.delete(id); progresses.delete(id); }
-        heads.append(addAudio);
-        addAudio.style.top = `${top}px`; addAudio.disabled = tracks.find(track => track.id === 'a2')?.clips.some(busy) || false;
-        addAudio.textContent = twoAudio ? t('− Audio track', '－ 声音轨') : t('+ Audio track', '＋ 声音轨');
-        addAudio.dataset.sign = addAudio.textContent.slice(0, 1); // Phone widths show the sign alone.
-        addAudio.title = '';
-        addAudio.setAttribute('aria-label', addAudio.textContent);
-        content.style.height = `${top - 6}px`; playhead.style.height = `${top - 24}px`;
+        addVideo.disabled = videoTracks.length >= model.MAX_VIDEO_TRACKS;
+        addVideo.dataset.sign = '+V';
+        addVideo.title = t('Add video track', '添加画面轨');
+        addVideo.setAttribute('aria-label', addVideo.title);
+        addAudio.disabled = audioTracks.length >= model.MAX_AUDIO_TRACKS;
+        addAudio.dataset.sign = '+A';
+        addAudio.title = t('Add audio track', '添加声音轨');
+        addAudio.setAttribute('aria-label', addAudio.title);
+        const contentHeight = Math.max(top, 134);
+        content.style.height = `${contentHeight}px`;
+        headsList.style.height = `${contentHeight}px`;
+        playhead.style.height = `${Math.max(0, contentHeight - 24)}px`;
+        headsScroll.scrollTop = scroll.scrollTop;
         layout();
         const failure = openFailure && clips.get(openFailure);
         if (failure && model.clipState(failure.clip) === 'failed' && state.selection?.ids?.includes(openFailure)) failedPopover(failure);
@@ -598,7 +631,9 @@ export function createTracks(host, {state, sources = {}, t = en => en, actions =
         tooltip.hidden = true; plannedLines.hidden = false; cachedPlan = ''; clearTimeout(estimateTimer); estimateToken++;
         for (const id of [...(gesture?.ids || []), ...(gesture?.rightPreviewIds || [])]) {
             const item = locate(id);
-            if (item) { item.element.classList.remove('fv-ed-dragging'); item.element.style.transform = ''; position(item.element, item.clip.start, item.clip.frames); }
+            if (item) { item.element.classList.remove('fv-ed-dragging'); item.element.style.transform = ''; position(item.element, item.clip.start, item.clip.frames);
+                if (item.media) item.media.style.backgroundPosition = `-${pixels(item.clip.in || 0)}px center`;
+            }
         }
         delete element.dataset.cursor; selectionBox.classList.remove('fv-ed-dragging', 'fv-ed-cannot-drop');
         plannedLines.querySelectorAll('[data-limited]').forEach(line => line.removeAttribute('data-limited'));
@@ -651,7 +686,7 @@ export function createTracks(host, {state, sources = {}, t = en => en, actions =
             && planned.every((clip, i) => clip.pending && !clip.source && (!i || planned[i - 1].start + planned[i - 1].frames === clip.start));
         if (selection?.kind === 'range' && !materialized) {
             const shape = geometry(selection.tracks), position = x - pixels(selection.start), width = pixels(selection.frames);
-            if (y >= shape.top && y <= shape.top + shape.height && position >= -6 && position <= width + 6) {
+            if (y >= shape.top && y <= shape.top + shape.height && position >= -10 && position <= width + 10) {
                 const edge = hitEdge(position, width);
                 if (edge) return {range: selection, edge, track};
                 let at = 0;
@@ -672,18 +707,50 @@ export function createTracks(host, {state, sources = {}, t = en => en, actions =
                 return {item: primary, neighbor: plannedNeighbor(primary), track: primary.track};
             }
         }
-        const pointed = candidates.find(item => item.clip.id === event.target.closest?.('.fv-ed-clip')?.dataset.clip);
-        // Expanded tiny parts need DOM priority; ordinary shared edges keep the
-        // left part's precedence even when the next handle overlaps.
-        const direct = (pointed && pixels(pointed.clip.frames) < 2 ? pointed : null)
-            || candidates.find(item => x >= pixels(item.clip.start) && x <= pixels(item.clip.start) + Math.max(2, pixels(item.clip.frames)));
-        const item = direct || candidates.find(item => hitEdge(x - pixels(item.clip.start), Math.max(2, pixels(item.clip.frames))));
-        return {item, track, edge: item ? hitEdge(x - pixels(item.clip.start), Math.max(2, pixels(item.clip.frames))) : null};
+        const handle = event.target?.closest?.('.fv-ed-trim-handle');
+        if (handle) {
+            if (handle.dataset.edge) {
+                const handleClipId = handle.closest?.('.fv-ed-clip')?.dataset.clip
+                    || (state.selection?.kind === 'clip' ? state.selection.ids[0] : null);
+                const handleItem = candidates.find(item => item.clip.id === handleClipId);
+                if (handleItem) {
+                    return {item: handleItem, track, edge: handle.dataset.edge};
+                }
+                if (state.selection?.kind === 'range') {
+                    return {range: state.selection, edge: handle.dataset.edge, track};
+                }
+            }
+        }
+        const pointed = candidates.find(item => item.clip.id === event.target?.closest?.('.fv-ed-clip')?.dataset.clip);
+        if (pointed) {
+            const edge = hitEdge(x - pixels(pointed.clip.start), Math.max(2, pixels(pointed.clip.frames)), !!handle);
+            return {item: pointed, track, edge};
+        }
+        const selectedIds = new Set(state.selection?.kind === 'clip' ? state.selection.ids : []);
+        let bestItem = null, bestEdge = null, bestDist = Infinity;
+        for (const cand of candidates) {
+            const candStart = pixels(cand.clip.start);
+            const candWidth = Math.max(2, pixels(cand.clip.frames));
+            const edge = hitEdge(x - candStart, candWidth, !!handle);
+            if (edge) {
+                const edgeX = edge === 'start' ? candStart : candStart + candWidth;
+                let dist = Math.abs(x - edgeX);
+                if (selectedIds.has(cand.clip.id)) dist -= 2;
+                if (dist < bestDist) {
+                    bestDist = dist;
+                    bestItem = cand;
+                    bestEdge = edge;
+                }
+            }
+        }
+        if (bestItem) return {item: bestItem, track, edge: bestEdge};
+        const direct = candidates.find(item => x >= pixels(item.clip.start) && x <= pixels(item.clip.start) + Math.max(2, pixels(item.clip.frames)));
+        return {item: direct || null, track, edge: null};
     }
     function startPointer(event) {
         if (event.button !== 0 || !event.isPrimary || gesture || isTyping(event.target) || event.target.closest('.fv-ed-track-zoom, .fv-ed-clip-popover')) return;
         if (selectGestures.begin(event)) { popover.hidden = true; return; }
-        const seeking = event.target.closest('.fv-ed-ruler, .fv-ed-playhead-handle');
+        const seeking = event.target.closest('.fv-ed-ruler, .fv-ed-playhead-handle, .fv-ed-playhead');
         const hit = seeking ? {} : pointerHit(event);
         if (!seeking && !hit.track && !hit.range) return;
         event.preventDefault(); event.stopPropagation(); element.focus({preventScroll: true}); popover.hidden = true;
@@ -701,7 +768,7 @@ export function createTracks(host, {state, sources = {}, t = en => en, actions =
         if (item) state.select({kind: 'clip', ids: [id]});
         if (item && model.pair(state.record, id).some(busy)) { gesture.type = 'click'; gesture.blocked = true; }
         if (gesture.type === 'move') gesture.members = gesture.ids.map(id => locate(id).clip);
-        if (seeking) seekPlayhead(anchor);
+        if (seeking || (!edge && !neighbor && !range)) seekPlayhead(anchor, event);
         element.dataset.cursor = ['move', 'rangeMove'].includes(gesture.type) ? 'grabbing' : gesture.type === 'click' ? 'default' : 'ew-resize';
         element.setPointerCapture(event.pointerId);
     }
@@ -787,8 +854,13 @@ export function createTracks(host, {state, sources = {}, t = en => en, actions =
             const result = moveParameters(gesture.clip, gesture.anchor, frame, dragPoints(desired, gesture.clip.frames), state.zoom);
             result.track = isText(gesture.clip) ? pointerHit(event).track : null;
             const pointedTrack = pointerTrackAt(event);
-            result.targetTrack = gesture.ids.length === 1 && ['a1', 'a2'].includes(gesture.track)
-                && ['a1', 'a2'].includes(pointedTrack) ? pointedTrack : undefined;
+            if (model.isVideoTrackId(gesture.track) && model.isVideoTrackId(pointedTrack) && gesture.clip.source && !gesture.clip.pending) {
+                result.targetTrack = pointedTrack;
+            } else if (gesture.ids.length === 1 && model.isAudioTrackId(gesture.track) && model.isAudioTrackId(pointedTrack)) {
+                result.targetTrack = pointedTrack;
+            } else {
+                result.targetTrack = undefined;
+            }
             gesture.result = result;
             const track = state.record.tracks.find(row => row.id === (result.targetTrack || gesture.track));
             const drop = isText(gesture.clip) ? {hit: false} : insertionPoint(track.clips, result.frame, gesture.ids);
@@ -805,8 +877,10 @@ export function createTracks(host, {state, sources = {}, t = en => en, actions =
             catch (caught) { if (!(caught instanceof model.EditError)) throw caught; error = caught; }
             if (preview) for (const row of preview.tracks) for (const clip of row.clips) {
                 const item = locate(clip.id);
-                if (!gesture.ids.includes(clip.id) && clip.start !== item.clip.start) {
-                    position(item.element, clip.start, clip.frames); gesture.rightPreviewIds.push(clip.id);
+                if (item && !gesture.ids.includes(clip.id) && clip.start !== item.clip.start) {
+                    position(item.element, clip.start, clip.frames);
+                    if (item.media) item.media.style.backgroundPosition = `-${pixels(clip.in || 0)}px center`;
+                    gesture.rightPreviewIds.push(clip.id);
                     shifted = Math.max(shifted, clip.start - item.clip.start);
                 }
             }
@@ -816,9 +890,14 @@ export function createTracks(host, {state, sources = {}, t = en => en, actions =
             for (const id of gesture.ids) {
                 const item = locate(id); item.element.classList.add('fv-ed-dragging'); position(item.element, landing, item.clip.frames);
                 const row = previewTracks.get(id) || item.track;
-                item.element.style.transform = row === item.track ? '' : `translateY(${rows.get(row).top - rows.get(item.track).top}px)`;
+                const targetRow = rows.get(row);
+                item.element.style.transform = (!targetRow || row === item.track) ? '' : `translateY(${targetRow.top - rows.get(item.track).top}px)`;
             }
-            box(selectionBox, {start: landing, frames: gesture.clip.frames, tracks: gesture.ids.map(id => previewTracks.get(id) || locate(id).track)});
+            const boxTracks = gesture.ids.map(id => {
+                const r = previewTracks.get(id) || locate(id).track;
+                return rows.has(r) ? r : locate(id).track;
+            });
+            box(selectionBox, {start: landing, frames: gesture.clip.frames, tracks: boxTracks});
             hint({start: landing, frames: gesture.clip.frames}, event, false, true);
             selectionBox.classList.toggle('fv-ed-cannot-drop', !!error);
             if (error) tooltip.hidden = true;
@@ -845,6 +924,16 @@ export function createTracks(host, {state, sources = {}, t = en => en, actions =
                 for (const id of gesture.ids) position(locate(id).element, selection.start, selection.frames);
                 box(selectionBox, selection); borders(selectionBox, selection); handles(selectionBox); hint(selection, event); showGuide(result.guide);
                 return;
+            }
+            if (gesture.edge === 'start') {
+                const members = model.pair(state.record, gesture.id);
+                const minStart = Math.max(0, ...members.map(m => {
+                    const t = state.record.tracks.find(row => row.clips.some(c => c.id === m.id));
+                    const prev = t?.clips.filter(c => c.start < m.start && !gesture.ids.includes(c.id)) || [];
+                    return Math.max(prev.length ? Math.max(...prev.map(c => c.start + c.frames)) : 0, m.start - m.in);
+                }));
+                const maxStart = Math.min(...members.map(m => m.start + m.frames - model.FPS));
+                result.frame = Math.max(minStart, Math.min(maxStart, result.frame));
             }
             const originalEnd = gesture.clip.start + gesture.clip.frames;
             const edit = value => value.kind === 'extend'
@@ -882,7 +971,9 @@ export function createTracks(host, {state, sources = {}, t = en => en, actions =
             for (const track of preview.tracks) for (const clip of track.clips) {
                 const item = locate(clip.id); if (!item) continue;
                 if (clip.start !== item.clip.start || clip.frames !== item.clip.frames) {
-                    position(item.element, clip.start, clip.frames); gesture.rightPreviewIds.push(clip.id);
+                    position(item.element, clip.start, clip.frames);
+                    if (item.media) item.media.style.backgroundPosition = `-${pixels(clip.in || 0)}px center`;
+                    gesture.rightPreviewIds.push(clip.id);
                     if (!gesture.ids.includes(clip.id)) shifted = Math.max(shifted, clip.start - item.clip.start);
                 }
             }
@@ -902,9 +993,20 @@ export function createTracks(host, {state, sources = {}, t = en => en, actions =
             } else {
                 previewBox.hidden = true; tooltip.hidden = true;
                 const clip = model.find(preview, gesture.id);
-                for (const id of gesture.ids) position(locate(id).element, clip.start, clip.frames);
+                for (const id of gesture.ids) {
+                    const it = locate(id);
+                    if (it) {
+                        position(it.element, clip.start, clip.frames);
+                        if (it.media) it.media.style.backgroundPosition = `-${pixels(clip.in || 0)}px center`;
+                    }
+                }
                 box(selectionBox, {start: clip.start, frames: clip.frames, tracks});
                 hint({start: clip.start, frames: clip.frames}, event);
+                if (gesture.edge === 'start') {
+                    state.seek(clip.start);
+                } else if (gesture.edge === 'end') {
+                    state.seek(Math.max(clip.start, clip.start + clip.frames - 1));
+                }
             }
             const growth = model.find(preview, gesture.id).start + model.find(preview, gesture.id).frames - originalEnd
                 + (result.kind === 'extend' ? result.frames : 0);
@@ -925,9 +1027,10 @@ export function createTracks(host, {state, sources = {}, t = en => en, actions =
         const finished = gesture; clearPreview(); gesture = null; selectionBox.classList.remove('fv-ed-dragging'); stopAutoScroll();
         if (element.hasPointerCapture(finished.pointer)) element.releasePointerCapture(finished.pointer);
         try {
-        if (cancel) { state.select(finished.previousSelection); if (finished.type === 'seek') state.seek(finished.previousPlayhead); return; }
+        if (cancel) { state.select(finished.previousSelection); state.seek(finished.previousPlayhead); return; }
         if (finished.type === 'seek') return;
         if (!finished.moved || finished.type === 'click') {
+            seekPlayhead(finished.anchor, event);
             clickSelection({target: finished.target, clientX: event.clientX, range: finished.range, clipId: finished.id}); return;
         }
         if (finished.type === 'rangeMove' && finished.rangeBlocked) return;
@@ -946,6 +1049,9 @@ export function createTracks(host, {state, sources = {}, t = en => en, actions =
                 actions.notify?.(t(`Extended to ${result.frames / model.FPS} s.`, `已补到 ${result.frames / model.FPS} 秒。`));
             }
         } else attempt(t('Trim', '裁短'), record => model.trim(record, finished.id, finished.edge, result.frame));
+        if (finished.edge === 'start' && result?.frame != null) {
+            state.seek(result.frame);
+        }
         renderSelection();
         } finally { actions.gestureEnd?.(); }
     }
@@ -1027,25 +1133,34 @@ export function createTracks(host, {state, sources = {}, t = en => en, actions =
         const nodes = [], added = record.tracks.flatMap(track => track.clips
             .filter(clip => !clips.has(clip.id)).map(clip => ({track: track.id, clip})));
         sourcePreview = {record: state.record, nodes};
-        if (added.some(item => item.track === 'a2') && !rows.has('a2')) {
-            const first = rows.get('a1'), top = first.top + first.height + 6;
-            const row = create('div', 'fv-ed-track-row'); row.dataset.track = 'a2'; row.dataset.preview = 'true';
-            const head = create('div', 'fv-ed-track-head'); head.dataset.track = 'a2'; head.dataset.preview = 'true';
-            const name = t('Audio 2', '声音 2'); head.title = name; head.append(icon('audio'), create('span', '', name));
+        const newAudio = added.find(item => model.isAudioTrackId(item.track) && !rows.has(item.track));
+        let newAudioTop = null;
+        if (newAudio) {
+            const audioRows = [...rows.entries()].filter(([id]) => model.isAudioTrackId(id)).map(([, r]) => r);
+            const lastAudio = audioRows.reduce((best, r) => !best || r.top > best.top ? r : best, null) || rows.get('a1');
+            const top = lastAudio.top + lastAudio.height + 6;
+            newAudioTop = top;
+            const num = model.trackNumber(newAudio.track);
+            const row = create('div', 'fv-ed-track-row'); row.dataset.track = newAudio.track; row.dataset.preview = 'true';
+            const head = create('div', 'fv-ed-track-head'); head.dataset.track = newAudio.track; head.dataset.preview = 'true';
+            const name = t(`Audio ${num}`, `声音 ${num}`); head.title = name; head.append(icon('audio'), create('span', '', name));
             row.setAttribute('aria-label', name);
             row.style.top = head.style.top = `${top}px`; row.style.height = head.style.height = '40px';
-            const oldName = first.head.title, oldTop = addAudio.style.top, oldHeight = content.style.height, oldPlayhead = playhead.style.height;
+            const first = rows.get('a1');
+            const oldName = first.head.title, oldHeight = content.style.height, oldHeadsHeight = headsList.style.height, oldPlayhead = playhead.style.height;
             sourcePreview.restore = () => {
                 first.head.title = oldName; first.head.querySelector('span').textContent = oldName;
-                addAudio.style.top = oldTop; content.style.height = oldHeight; playhead.style.height = oldPlayhead;
+                content.style.height = oldHeight; headsList.style.height = oldHeadsHeight; playhead.style.height = oldPlayhead;
             };
-            first.head.title = t('Audio 1', '声音 1'); first.head.querySelector('span').textContent = first.head.title;
-            addAudio.style.top = `${top + 46}px`; content.style.height = `${top + 40}px`; playhead.style.height = `${top + 22}px`;
-            heads.insertBefore(head, addAudio); content.insertBefore(row, overlays); nodes.push(head, row);
+            if (audioRows.length === 1) {
+                first.head.title = t('Audio 1', '声音 1'); first.head.querySelector('span').textContent = first.head.title;
+            }
+            content.style.height = `${top + 46}px`; headsList.style.height = `${top + 46}px`; playhead.style.height = `${top + 22}px`;
+            headsList.append(head); content.insertBefore(row, overlays); nodes.push(head, row);
         }
         for (const {track, clip} of added) {
             const node = create('div', 'fv-ed-gesture-preview fv-ed-source-placement'); node.dataset.track = track;
-            const row = rows.get(track), top = row?.top ?? rows.get('a1').top + rows.get('a1').height + 6;
+            const row = rows.get(track), top = row?.top ?? newAudioTop ?? (rows.get('a1').top + rows.get('a1').height + 6);
             node.style.top = `${top}px`; node.style.height = `${row?.height ?? 40}px`;
             position(node, clip.start, clip.frames); overlays.append(node); nodes.push(node);
         }
@@ -1071,11 +1186,17 @@ export function createTracks(host, {state, sources = {}, t = en => en, actions =
             clearSourcePreview();
             dropPreviewKey = key;
             if (draggedSource) try {
-                const preview = model.insertSource(state.record, {...draggedSource, at: frame.frame, targetTrack: audioTargetAt(draggedSource, event)});
-                const added = previewSourcePlacement(preview), sound = added.find(item => item.track !== 'v1');
-                const name = sound ? preview.tracks.length === 3
-                    ? t(`Audio ${sound.track === 'a1' ? 1 : 2}`, `声音 ${sound.track === 'a1' ? 1 : 2}`) : t('Audio', '声音') : '';
-                dropPoint = {frame: added[0].clip.start, label: `${clock(added[0].clip.start)} – ${clock(added[0].clip.start + draggedSource.frames)}${name ? ` · ${name}` : ''}`};
+                const preview = model.insertSource(state.record, {...draggedSource, at: frame.frame, targetTrack: dropTargetAt(draggedSource, event)});
+                const added = previewSourcePlacement(preview);
+                const pic = added.find(item => model.isVideoTrackId(item.track));
+                const sound = added.find(item => model.isAudioTrackId(item.track));
+                const vCount = preview.tracks.filter(row => row.kind === 'video').length;
+                const aCount = preview.tracks.filter(row => row.kind === 'audio').length;
+                const labels = [];
+                if (pic && vCount > 1) labels.push(t(`Video ${model.trackNumber(pic.track)}`, `画面 ${model.trackNumber(pic.track)}`));
+                if (sound) labels.push(aCount > 1 ? t(`Audio ${model.trackNumber(sound.track)}`, `声音 ${model.trackNumber(sound.track)}`) : t('Audio', '声音'));
+                const suffix = labels.length ? ` · ${labels.join(' + ')}` : '';
+                dropPoint = {frame: added[0].clip.start, label: `${clock(added[0].clip.start)} – ${clock(added[0].clip.start + draggedSource.frames)}${suffix}`};
             } catch (error) {
                 if (!(error instanceof model.EditError)) throw error;
                 sourcePreview = {record: state.record, nodes: []};
@@ -1108,9 +1229,9 @@ export function createTracks(host, {state, sources = {}, t = en => en, actions =
         const payload = sourcePayload(event.dataTransfer?.getData(SOURCE_TYPE));
         if (!payload) { showInsertion(null); showGuide(null); return; }
         event.preventDefault(); event.stopPropagation();
-        // Audio-only library drops honor the pointed row through normal insertion rules.
+        // Library drops honor the pointed video or audio row through normal insertion rules.
         const at = snap(frameAt(event), transportSnapPoints(state, allPoints([]), event), state.zoom).frame;
-        const targetTrack = audioTargetAt(payload, event);
+        const targetTrack = dropTargetAt(payload, event);
         if (actions.insertSource) Promise.resolve(actions.insertSource({...payload, at, targetTrack}, {loadMetadata: true})).catch(error => actions.editError?.(error));
         else attempt(t('Insert clip', '放入素材'), record => model.insertSource(record, {...payload, at, targetTrack}), {clearRange: true});
         showInsertion(null); showGuide(null); dropPoint = null; dropPreviewKey = ''; draggedSource = null;
@@ -1133,33 +1254,47 @@ export function createTracks(host, {state, sources = {}, t = en => en, actions =
         const anchor = clamp(event.clientX - scroll.getBoundingClientRect().left, 0, scroll.clientWidth);
         zoom(state.zoom * Math.exp(-clamp(delta, -600, 600) * .002), anchor);
     }
-    on(addAudio, 'pointerdown', event => event.stopPropagation());
-    const activateAudio = event => {
-        event.stopPropagation();
-        if (!addAudio.disabled) {
-            const removing = state.record.tracks.some(track => track.id === 'a2');
-            attempt(removing ? t('Remove Audio 2', '移除声音 2') : t('Add audio track', '添加声音轨'),
-                removing ? record => {
-                    const next = model.removeAudioTrack(record), selection = state.selection;
-                    // Record subscribers must not see a gap on a removed track.
-                    if (selection?.kind === 'gap' && selection.track === 'a2') state.select(null);
-                    else if (selection?.kind === 'range' && selection.tracks.includes('a2')) {
-                        const tracks = selection.tracks.filter(id => id !== 'a2');
-                        state.select(tracks.length ? {...selection, tracks} : null);
-                    }
-                    return next;
-                } : model.addAudioTrack);
-        }
+    const addVideoTrackAction = () => {
+        if (!addVideo.disabled) attempt(t('Add video track', '添加画面轨'), model.addVideoTrack);
     };
-    // The shell also routes captured keys through control onkeydown handlers.
-    addAudio.onkeydown = event => {
-        if ((event.key === ' ' || event.key === 'Enter') && !event.ctrlKey && !event.metaKey && !event.altKey) {
-            event.preventDefault(); activateAudio(event);
-        }
+    const addAudioTrackAction = () => {
+        if (!addAudio.disabled) attempt(t('Add audio track', '添加声音轨'), model.addAudioTrack);
     };
-    on(addAudio, 'click', activateAudio);
+    const removeTrackAction = trackId => {
+        const isVideo = model.isVideoTrackId(trackId) && trackId !== 'v1';
+        const isAudio = model.isAudioTrackId(trackId) && trackId !== 'a1';
+        if (!isVideo && !isAudio) return;
+        const num = model.trackNumber(trackId);
+        const label = isVideo ? t(`Remove Video ${num}`, `移除画面 ${num}`) : t(`Remove Audio ${num}`, `移除声音 ${num}`);
+        const selection = state.selection;
+        let options;
+        if (selection?.kind === 'gap' && selection.track === trackId) options = {selectionAfter: null};
+        else if (selection?.kind === 'range' && selection.tracks.includes(trackId)) {
+            const remaining = selection.tracks.filter(id => id !== trackId);
+            options = {selectionAfter: remaining.length ? {...selection, tracks: remaining} : null};
+        }
+        attempt(label, record => isVideo ? model.removeVideoTrack(record, trackId) : model.removeAudioTrack(record, trackId), options);
+    };
+    const trackActionsApi = {...actions, addVideoTrack: addVideoTrackAction, addAudioTrack: addAudioTrackAction, removeTrack: removeTrackAction};
+    for (const [btn, handler] of [[addVideo, addVideoTrackAction], [addAudio, addAudioTrackAction]]) {
+        on(btn, 'pointerdown', event => event.stopPropagation());
+        const activate = event => { event.stopPropagation(); handler(); };
+        btn.onkeydown = event => {
+            if ((event.key === ' ' || event.key === 'Enter') && !event.ctrlKey && !event.metaKey && !event.altKey) {
+                event.preventDefault(); activate(event);
+            }
+        };
+        on(btn, 'click', activate);
+    }
+    on(heads, 'wheel', event => {
+        if (event.ctrlKey || event.metaKey) return;
+        if (scroll.scrollHeight > scroll.clientHeight) {
+            scroll.scrollTop += event.deltaY;
+            headsScroll.scrollTop = scroll.scrollTop;
+        }
+    }, {passive: true});
     on(element, 'pointerdown', startPointer); on(element, 'pointermove', pointerMove);
-    const menu = createTrackMenu(element, {state, t, actions, hitTest: pointerHit, frameAt, trackAt, choose: id => selectGestures.choose(id)});
+    const menu = createTrackMenu(element, {state, t, actions: trackActionsApi, hitTest: pointerHit, frameAt, trackAt, choose: id => selectGestures.choose(id)});
     on(element, 'pointerup', event => { if (selectGestures.finish(event)) return; event.stopPropagation(); stopPointer(event); });
     on(element, 'pointercancel', event => { if (!selectGestures.finish(event, true)) stopPointer(event, true); });
     on(element, 'lostpointercapture', event => { selectGestures.finish(event, true); if (gesture?.pointer === event.pointerId) stopPointer(event, true); });
@@ -1171,6 +1306,7 @@ export function createTracks(host, {state, sources = {}, t = en => en, actions =
     });
     on(scroll, 'scroll', renderRuler, {passive: true});
     on(scroll, 'scroll', renderEmptyHints, {passive: true});
+    on(scroll, 'scroll', () => { headsScroll.scrollTop = scroll.scrollTop; }, {passive: true});
     on(scroll, 'wheel', wheel, {passive: false});
     on(scroll, 'dragover', dropOver); on(scroll, 'drop', dropSource);
     on(document, 'dragstart', event => {
@@ -1196,7 +1332,7 @@ export function createTracks(host, {state, sources = {}, t = en => en, actions =
     });
     const observer = new ResizeObserver(layout); observer.observe(scroll);
     selectionBox.hidden = previewBox.hidden = guide.hidden = insertion.hidden = true;
-    const audioControls = attachAudioTracks(element, {state, t, actions});
+    const audioControls = attachAudioTracks(element, {state, t, actions: trackActionsApi});
     renderRecord(); audioControls.refresh();
     let blockedTimer = null, blockedIds = [];
     function flashBlocked(frame = state.playhead) {
@@ -1255,6 +1391,7 @@ export function createTracks(host, {state, sources = {}, t = en => en, actions =
             menu.dispose();
             disposed = true; clearTimeout(blockedTimer); unsubscribe(); observer.disconnect(); listeners.forEach(remove => remove());
             audioControls.dispose();
+            addVideo.onkeydown = null;
             addAudio.onkeydown = null;
             cancelAnimationFrame(pointerFrame); stopAutoScroll(); clearTimeout(estimateTimer); estimateToken++;
             clips.forEach(item => item.component?.dispose()); element.remove();

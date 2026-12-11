@@ -1,11 +1,11 @@
 // Text UI owns its controls, preview overlays and secondary menus. Timeline
 // editing remains in editor_tracks/model/select and the shared history.
-import * as model from './editor_model.js';
+import * as model from './editor_model.js?v=20261210-v72';
 import {FONT_KEYS} from './fonts.js';
-import {row, button, slider, number, segmented, toggle} from './editor_adjust.js';
-import {isText, isTextTrack, addText, changeText, changeSubtitleStyle, styleOf, activeText, setTextTrack, parseSRT, decodeSRT, importSRT, addSubtitles, defaults, cleanStyle, SUBTITLE_DEFAULTS} from './editor_text_model.js';
+import {row, button, slider, number, segmented, toggle} from './editor_adjust.js?v=20261210-v72';
+import {isText, isTextTrack, addText, changeText, changeSubtitleStyle, styleOf, activeText, setTextTrack, parseSRT, decodeSRT, importSRT, addSubtitles, defaults, cleanStyle, SUBTITLE_DEFAULTS} from './editor_text_model.js?v=20261210-v72';
 import {loadCoverage, loadTextFonts, textFontStack, missingGlyphs, missingHint, overTwoHint, textLayout, drawText} from './editor_text_layout.js';
-import {createSelectionActions, isTyping} from './editor_select.js';
+import {createSelectionActions, isTyping} from './editor_select.js?v=20261210-v72';
 import {plan} from './editor_geometry.js';
 import {isolateDialogKeys} from './dialog_keys.js';
 import {issueButton} from './issue_button.js';
@@ -284,25 +284,37 @@ export function createEditorText({element,state,t,actions,adjust,player,toolbar,
         for(const b of controls.children){b.setAttribute('aria-pressed',String(!!track[b.dataset.flag]));b.title=b.getAttribute('aria-label');}
     };
     function textEntries(){return activeText(record(),state.playhead);}
+    function topVideoClip(r){
+        const at=model.at(r,state.playhead);
+        const videoTracks=r.tracks.filter(t=>t.kind==='video');
+        for(let i=videoTracks.length-1;i>=0;i--){const row=at[videoTracks[i].id];if(row?.clip?.source)return row.clip;}
+        return at.v1?.clip||null;
+    }
     function frameMap(){
         const r=record(),c=selectedText(),hasSelection=!!c;
         const sw=Number(frame.style.getPropertyValue('--fv-ed-width'))||r.width,sh=Number(frame.style.getPropertyValue('--fv-ed-height'))||r.height;
         if(hasSelection){frame.style.setProperty('--fv-ed-width',String(r.width));frame.style.setProperty('--fv-ed-height',String(r.height));return {x:0,y:0,w:r.width,h:r.height,cw:r.width,ch:r.height};}
-        const video=model.at(r,state.playhead).v1?.clip;
+        const video=topVideoClip(r);
         const scale=(video?.fit==='contain'?Math.max:Math.min)(sw/r.width,sh/r.height);
         return {x:(sw-r.width*scale)/2,y:(sh-r.height*scale)/2,w:r.width*scale,h:r.height*scale,cw:sw,ch:sh};
     }
     function paintPicture(r){
         ctx.fillStyle='#000';ctx.fillRect(0,0,r.width,r.height);
-        const video=frame.querySelector('video.fv-ed-visible');if(!video||video.readyState<2)return;
-        const clip=model.at(r,state.playhead).v1?.clip||{},w=video.videoWidth,h=video.videoHeight;if(!w||!h)return;
-        const p=plan(clip,w,h,r.width,r.height),background=plan({...clip,fit:'cover',scale:1.05,offset_x:0,offset_y:0},w,h,r.width,r.height);
-        ctx.save();ctx.filter=`blur(${Math.max(1,r.height*.025)}px)`;ctx.transform(...background.matrix);const b=background.crop;ctx.drawImage(video,b.x,b.y,b.width,b.height,b.x,b.y,b.width,b.height);ctx.restore();
-        ctx.save();ctx.transform(...p.matrix);const {x,y,width:cw,height:ch}=p.crop;ctx.drawImage(video,x,y,cw,ch,x,y,cw,ch);ctx.restore();
+        const visible=[...frame.querySelectorAll('video.fv-ed-visible')].filter(v=>v.readyState>=2&&v.videoWidth&&v.videoHeight);
+        if(!visible.length)return;
+        visible.forEach((video,index)=>{
+            const clip=video._timelineClip||topVideoClip(r)||{},w=video.videoWidth,h=video.videoHeight;
+            const p=plan(clip,w,h,r.width,r.height);
+            if(index===0&&!p.covers){
+                const background=plan({...clip,fit:'cover',scale:1.05,offset_x:0,offset_y:0},w,h,r.width,r.height);
+                ctx.save();ctx.filter=`blur(${Math.max(1,r.height*.025)}px)`;ctx.transform(...background.matrix);const b=background.crop;ctx.drawImage(video,b.x,b.y,b.width,b.height,b.x,b.y,b.width,b.height);ctx.restore();
+            }
+            ctx.save();ctx.transform(...p.matrix);const {x,y,width:cw,height:ch}=p.crop;ctx.drawImage(video,x,y,cw,ch,x,y,cw,ch);ctx.restore();
+        });
     }
     function render(){
         if(disposed||!ctx)return;
-        const count=String(record().tracks.filter(isTextTrack).length),audio2=String(record().tracks.some(t=>t.id==='a2'));
+        const count=String(record().tracks.filter(isTextTrack).length),audio2=String(record().tracks.filter(t=>t.kind==='audio').length>1);
         if(element.dataset.textTracks!==count)element.dataset.textTracks=count;
         if(element.dataset.textAudio2!==audio2)element.dataset.textAudio2=audio2;
         if(!ready&&record().tracks.some(isTextTrack))ensureFonts();

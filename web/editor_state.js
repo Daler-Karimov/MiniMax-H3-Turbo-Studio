@@ -1,7 +1,7 @@
 // One bounded history holds record edits and committed range gestures.
 // Generation results update record snapshots; ranges never change the record.
-import {parse, EditError, duration, linkedIds, find, copyName, planRange} from './editor_model.js';
-import {assertLockedUnchanged, unlockedSelection} from './editor_audio_model.js';
+import {parse, EditError, duration, linkedIds, find, copyName, planRange} from './editor_model.js?v=20261210-v72';
+import {assertLockedUnchanged, unlockedSelection} from './editor_audio_model.js?v=20261210-v72';
 const freeze = value => {
     if (value && typeof value === 'object') { Object.values(value).forEach(freeze); Object.freeze(value); }
     return value;
